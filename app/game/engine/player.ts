@@ -1,7 +1,14 @@
 import * as THREE from "three";
-import { Level, WALL_H } from "./level";
+import { Building } from "./building";
+import { WALL_H } from "./level";
 
 export const EYE_HEIGHT = 1.62;
+/**
+ * How fast the eye settles onto a new tread height. Fast enough that the
+ * stairs never feel like an elevator, slow enough that the nine risers of a
+ * flight read as a climb rather than a stutter.
+ */
+const STAIR_EASE = 13;
 const RADIUS = 0.32;
 const WALK_SPEED = 2.7;
 const SPRINT_SPEED = 4.7;
@@ -57,7 +64,10 @@ export class Player {
   onStep: ((sprinting: boolean) => void) | null = null;
   onFlashlightToggle: ((on: boolean) => void) | null = null;
 
-  constructor(private level: Level, aspect: number) {
+  /** Storey the player is standing on — drives residency and collision. */
+  floor = 0;
+
+  constructor(private level: Building, aspect: number) {
     this.pos = level.spawn.clone();
     // Far plane pulled in to where the fog has already closed: at 55m the
     // exponential fog leaves ~4% of the original colour, so nothing is lost
@@ -381,7 +391,20 @@ export class Player {
 
     this.pos.x += this.vel.x * dt;
     this.pos.z += this.vel.z * dt;
-    if (!this.noclip) this.level.collide(this.pos, RADIUS);
+    if (!this.noclip) this.level.collide(this.pos, RADIUS, this.floor);
+
+    // --- vertical: the storey you are on, or the tread you are standing on.
+    // Nothing here jumps or falls — the only relief in the building is the
+    // stairs, so the height is simply queried and eased into. The ease is
+    // what turns nine discrete treads into a climb you feel in the camera
+    // instead of nine teleports.
+    if (!this.noclip) {
+      const target = this.level.groundY(this.pos.x, this.pos.z, this.pos.y);
+      const climbing = Math.abs(target - this.pos.y) > 1e-4;
+      this.pos.y += (target - this.pos.y) * Math.min(1, dt * STAIR_EASE);
+      if (climbing && Math.abs(target - this.pos.y) < 0.004) this.pos.y = target;
+    }
+    this.floor = this.level.floorOf(this.pos.y);
 
     // --- head bob
     const speed = this.speed;
@@ -412,7 +435,7 @@ export class Player {
 
     this.camera.position.set(
       this.pos.x + bobX * Math.cos(this.yaw) + shX,
-      EYE_HEIGHT - this.crouch + bobY + breathe + shY,
+      this.pos.y + EYE_HEIGHT - this.crouch + bobY + breathe + shY,
       this.pos.z + bobX * -Math.sin(this.yaw),
     );
     this.camera.rotation.set(this.pitch, this.yaw, 0);
@@ -444,12 +467,12 @@ export class Player {
       const dx = -Math.sin(this.yaw) * cosP;
       const dz = -Math.cos(this.yaw) * cosP;
       for (let d = 0.25; d < DIM_RANGE; d += 0.22) {
-        if (this.level.solidAtWorld(this.pos.x + dx * d, this.pos.z + dz * d)) {
+        if (this.level.solidAtWorld(this.pos.x + dx * d, this.pos.z + dz * d, this.floor)) {
           aimDist = d;
           break;
         }
       }
-      const eyeY = EYE_HEIGHT - this.crouch;
+      const eyeY = EYE_HEIGHT - this.crouch; // above this storey's slab
       const dirY = Math.sin(this.pitch);
       if (dirY < -0.05) aimDist = Math.min(aimDist, eyeY / -dirY);
       else if (dirY > 0.05) aimDist = Math.min(aimDist, (WALL_H - eyeY) / dirY);

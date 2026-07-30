@@ -24,6 +24,8 @@ const INITIAL_HUD: HudState = {
   sneaking: false,
   cheats: null,
   mapCheat: false,
+  floor: 0,
+  floorCount: 4,
 };
 
 export default function GameShell() {
@@ -217,9 +219,12 @@ export default function GameShell() {
             </div>
           )}
 
-          {/* pages */}
+          {/* pages + which storey you're on */}
           <div className="font-elite absolute bottom-4 left-5 text-sm tracking-[0.3em] text-amber-100/60">
             PAGES {hud.pages}/{hud.totalPages}
+            <span className="ml-4 text-amber-100/40">
+              {hud.floor === 0 ? "GROUND FLOOR" : `FLOOR ${hud.floor}`}
+            </span>
           </div>
 
           {/* key hints (desktop only) */}

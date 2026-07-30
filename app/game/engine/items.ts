@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { Building } from "./building";
 import { Level } from "./level";
 import { makePageTexture, makeWaterLabelTexture, PAGE_TEXTS } from "./textures";
 
@@ -12,12 +13,18 @@ export type Interactable =
 interface Page {
   mesh: THREE.Mesh;
   collected: boolean;
+  /** Storey-local rest position — the mesh hangs off that storey's group. */
   basePos: THREE.Vector3;
+  /** Same point in world space, for range and line-of-sight tests. */
+  worldPos: THREE.Vector3;
+  floor: number;
   phase: number;
 }
 
 interface WaterBottle {
   group: THREE.Group;
+  worldPos: THREE.Vector3;
+  floor: number;
   labelMat: THREE.MeshStandardMaterial;
   taken: boolean;
   phase: number;
@@ -34,30 +41,40 @@ export class Items {
   private beyondGlow!: THREE.Mesh;
   private vTo = new THREE.Vector3(); // scratch — called every frame
 
-  constructor(private level: Level, seed: number, scene: THREE.Scene) {
+  constructor(private building: Building, seed: number, scene: THREE.Scene) {
+    void scene;
     const geo = new THREE.PlaneGeometry(0.21, 0.28);
-    this.level.pageSpots.slice(0, TOTAL_PAGES).forEach((spot, i) => {
-      const tex = makePageTexture(seed, i);
-      const mat = new THREE.MeshStandardMaterial({
-        map: tex,
-        emissive: 0xfff4cc,
-        emissiveMap: tex,
-        emissiveIntensity: 0.2, // catches the eye in darkness (pulsed in update)
-        roughness: 0.92,
-        side: THREE.DoubleSide,
-      });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.copy(spot.pos);
-      mesh.lookAt(spot.pos.clone().add(spot.normal));
-      mesh.rotateZ((Math.random() - 0.5) * 0.3);
-      scene.add(mesh);
-      this.pages.push({
-        mesh,
-        collected: false,
-        basePos: spot.pos.clone(),
-        phase: Math.random() * 10,
-      });
-    });
+    // Pages hang off the storey they belong to, so a page two floors up is
+    // not merely invisible — its geometry leaves the scene with its floor.
+    let pageIndex = 0;
+    for (const level of this.building.floors) {
+      for (const spot of level.pageSpots) {
+        if (pageIndex >= TOTAL_PAGES) break;
+        const i = pageIndex++;
+        const tex = makePageTexture(seed, i);
+        const mat = new THREE.MeshStandardMaterial({
+          map: tex,
+          emissive: 0xfff4cc,
+          emissiveMap: tex,
+          emissiveIntensity: 0.2, // catches the eye in darkness (pulsed in update)
+          roughness: 0.92,
+          side: THREE.DoubleSide,
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.copy(spot.pos);
+        mesh.lookAt(spot.pos.clone().add(spot.normal));
+        mesh.rotateZ((Math.random() - 0.5) * 0.3);
+        level.group.add(mesh);
+        this.pages.push({
+          mesh,
+          collected: false,
+          basePos: spot.pos.clone(),
+          worldPos: spot.pos.clone().setY(spot.pos.y + level.baseY),
+          floor: level.floor,
+          phase: Math.random() * 10,
+        });
+      }
+    }
 
     // Almond water — a glass bottle someone abandoned. Full stamina + calm.
     const bodyGeo = new THREE.CylinderGeometry(0.046, 0.05, 0.21, 12);
@@ -80,7 +97,10 @@ export class Items {
       roughness: 0.55,
     });
     const capMat = new THREE.MeshStandardMaterial({ color: 0xb09040, roughness: 0.45, metalness: 0.6 });
-    this.level.waterSpots.forEach((spot, i) => {
+    let waterIndex = 0;
+    for (const level of this.building.floors) {
+    for (const spot of level.waterSpots) {
+      const i = waterIndex++;
       const labelTex = makeWaterLabelTexture(seed + i);
       const labelMat = new THREE.MeshStandardMaterial({
         map: labelTex,
@@ -102,31 +122,39 @@ export class Items {
       g.position.copy(spot);
       g.scale.setScalar(1.32); // reads from a few meters without squinting
       g.rotation.y = Math.random() * Math.PI * 2;
-      scene.add(g);
-      this.waters.push({ group: g, labelMat, taken: false, phase: Math.random() * 10 });
-    });
+      level.group.add(g);
+      this.waters.push({
+        group: g,
+        worldPos: spot.clone().setY(spot.y + level.baseY),
+        floor: level.floor,
+        labelMat,
+        taken: false,
+        phase: Math.random() * 10,
+      });
+    }
+    }
 
-    // The white unknown waiting behind the exit door.
-    const facing = this.level.exit.facing;
-    const behind = this.level.exit.doorPos.clone().addScaledVector(facing, -0.6);
+    // The white unknown waiting behind the exit door — ground floor only.
+    const exit = this.building.exit;
+    const ground = this.building.floors[0];
+    const facing = exit.facing;
+    const behind = exit.doorPos.clone().addScaledVector(facing, -0.6);
     this.beyondGlow = new THREE.Mesh(
       new THREE.PlaneGeometry(2.2, 3),
       new THREE.MeshBasicMaterial({ color: new THREE.Color(1.7, 1.7, 1.55) }),
     );
     this.beyondGlow.position.set(behind.x, 1.4, behind.z);
-    this.beyondGlow.lookAt(
-      this.level.exit.doorPos.clone().addScaledVector(facing, 2),
-    );
+    this.beyondGlow.lookAt(exit.doorPos.clone().addScaledVector(facing, 2));
     this.beyondGlow.visible = false;
-    scene.add(this.beyondGlow);
+    ground.group.add(this.beyondGlow);
 
     this.beyondLight = new THREE.PointLight(0xfff8e8, 0, 9, 1.6);
     this.beyondLight.position.set(
-      this.level.exit.doorPos.x + facing.x,
+      exit.doorPos.x + facing.x,
       1.6,
-      this.level.exit.doorPos.z + facing.z,
+      exit.doorPos.z + facing.z,
     );
-    scene.add(this.beyondLight);
+    ground.group.add(this.beyondLight);
   }
 
   get allCollected(): boolean {
@@ -134,35 +162,46 @@ export class Items {
   }
 
   /** Same cell, or an unobstructed straight line to it through the maze walls. */
-  private hasLOS(a: THREE.Vector3, b: THREE.Vector3): boolean {
-    const ca = this.level.cellOf(a.x, a.z);
-    const cb = this.level.cellOf(b.x, b.z);
-    return this.level.lineOfSight(ca.x, ca.z, cb.x, cb.z);
+  private hasLOS(level: Level, a: THREE.Vector3, b: THREE.Vector3): boolean {
+    const ca = level.cellOf(a.x, a.z);
+    const cb = level.cellOf(b.x, b.z);
+    return level.lineOfSight(ca.x, ca.z, cb.x, cb.z);
   }
 
   /** Cheap cone test — what the player could grab right now. */
-  findInteractable(camPos: THREE.Vector3, camDir: THREE.Vector3): Interactable | null {
+  findInteractable(
+    camPos: THREE.Vector3,
+    camDir: THREE.Vector3,
+    floor: number,
+  ): Interactable | null {
     for (let i = 0; i < this.pages.length; i++) {
       const p = this.pages[i];
-      if (p.collected) continue;
-      const to = this.vTo.subVectors(p.mesh.position, camPos);
+      if (p.collected || p.floor !== floor) continue;
+      const to = this.vTo.subVectors(p.worldPos, camPos);
       const d = to.length();
       // Wall-thin gap between two rooms can put a page within range+cone
       // without it actually being visible — LOS keeps the prompt honest.
-      if (d < 2.6 && to.normalize().dot(camDir) > 0.8 && this.hasLOS(camPos, p.mesh.position)) {
+      if (
+        d < 2.6 && to.normalize().dot(camDir) > 0.8 &&
+        this.hasLOS(this.building.floors[p.floor], camPos, p.worldPos)
+      ) {
         return { type: "page", index: i, label: "TAKE PAGE" };
       }
     }
     for (let i = 0; i < this.waters.length; i++) {
       const w = this.waters[i];
-      if (w.taken) continue;
-      const to = this.vTo.subVectors(w.group.position, camPos);
+      if (w.taken || w.floor !== floor) continue;
+      const to = this.vTo.subVectors(w.worldPos, camPos);
       const d = to.length();
-      if (d < 2.4 && to.normalize().dot(camDir) > 0.78 && this.hasLOS(camPos, w.group.position)) {
+      if (
+        d < 2.4 && to.normalize().dot(camDir) > 0.78 &&
+        this.hasLOS(this.building.floors[w.floor], camPos, w.worldPos)
+      ) {
         return { type: "water", index: i, label: "DRINK ALMOND WATER" };
       }
     }
-    const toDoor = this.vTo.subVectors(this.level.exit.doorPos, camPos);
+    if (floor !== 0) return null;
+    const toDoor = this.vTo.subVectors(this.building.exit.doorPos, camPos);
     const dd = toDoor.length();
     if (dd < 3 && toDoor.normalize().dot(camDir) > 0.7) {
       return this.allCollected
@@ -178,9 +217,9 @@ export class Items {
     p.mesh.visible = false;
     this.collected++;
     if (this.allCollected) {
-      // The exit wakes up.
-      this.level.exit.light.intensity = 6;
-      (this.level.exit.sign.material as THREE.MeshBasicMaterial).color.setRGB(3.2, 3.2, 3.2);
+      // The exit wakes up, three floors down if that is where you left it.
+      this.building.exit.light.intensity = 6;
+      (this.building.exit.sign.material as THREE.MeshBasicMaterial).color.setRGB(3.2, 3.2, 3.2);
     }
     return PAGE_TEXTS[index % PAGE_TEXTS.length];
   }
@@ -218,14 +257,15 @@ export class Items {
     if (this.exitOpen && this.doorSwing < 1) {
       this.doorSwing = Math.min(1, this.doorSwing + dt * 0.8);
       const ease = 1 - Math.pow(1 - this.doorSwing, 3);
-      this.level.exit.door.rotation.y = -ease * 1.9;
-      this.level.exit.door.position.x = -Math.sin(ease * 1.9) * 0.55;
-      this.level.exit.door.position.z = -(1 - Math.cos(ease * 1.9)) * 0.55;
+      const door = this.building.exit.door;
+      door.rotation.y = -ease * 1.9;
+      door.position.x = -Math.sin(ease * 1.9) * 0.55;
+      door.position.z = -(1 - Math.cos(ease * 1.9)) * 0.55;
     }
 
     // Pulse the exit light once everything is collected.
     if (this.allCollected && !this.exitOpen) {
-      this.level.exit.light.intensity = 5 + Math.sin(time * 3.2) * 2.4;
+      this.building.exit.light.intensity = 5 + Math.sin(time * 3.2) * 2.4;
     }
   }
 }
