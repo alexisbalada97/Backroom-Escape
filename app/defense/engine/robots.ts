@@ -133,6 +133,24 @@ function humanoid(scale: number, body: THREE.Material, plate: THREE.Material, ey
   ];
 }
 
+/** a crawler hauling a glowing red charge on its back */
+function bomberParts(): PartDef[] {
+  const shell = metal(0x7a1e18, 0.4);
+  const charge = eyeMat(2.2, 0.25, 0.05);
+  const leg = (pivot: [number, number, number], anim: Anim): PartDef => ({
+    geo: rbox(0.07, 0.5, 0.07, 0.03), mat: JOINT, pivot, offset: [pivot[0] > 0 ? 0.25 : -0.25, -0.18, 0], anim,
+  });
+  return [
+    { geo: rbox(0.55, 0.24, 0.66, 0.09), mat: shell, pivot: [0, 0.42, 0], offset: [0, 0, 0], anim: "none", flash: true },
+    { geo: new THREE.SphereGeometry(0.24, 14, 10), mat: charge, pivot: [0, 0.68, -0.05], offset: [0, 0, 0], anim: "none" },
+    { geo: new THREE.TorusGeometry(0.26, 0.03, 6, 18).rotateX(Math.PI / 2), mat: JOINT, pivot: [0, 0.66, -0.05], offset: [0, 0, 0], anim: "rotor" },
+    leg([0.28, 0.42, 0.22], "legFR"),
+    leg([-0.28, 0.42, 0.22], "legFL"),
+    leg([0.28, 0.42, -0.22], "legBR"),
+    leg([-0.28, 0.42, -0.22], "legBL"),
+  ];
+}
+
 /** a walker chassis in olive with an arm cannon it raises to aim */
 function gunnerParts(): PartDef[] {
   const parts = humanoid(1, metal(0x5d6b3e), metal(0x2c3326, 0.5), eyeMat(0.3, 1.4, 0.3), 1);
@@ -198,6 +216,7 @@ function buildKinds(): Record<EnemyKind, KindDef> {
     },
     brute: { max: 16, parts: humanoid(1.35, metal(0xb06a30), metal(0x2c2a28, 0.55), eyeMat(1, 0.3, 0.05), 1.6) },
     gunner: { max: 30, parts: gunnerParts() },
+    bomber: { max: 30, parts: bomberParts() },
     titan: { max: 2, parts: humanoid(2.3, metal(0x3a3a44, 0.35), metal(0x8a1a1a, 0.4), eyeMat(1.6, 0.05, 0.05), 1.7) },
   };
 }
@@ -240,7 +259,7 @@ export class RobotRenderer {
   }
 
   update(enemies: Enemy[], time: number) {
-    const counts: Record<EnemyKind, number> = { crawler: 0, walker: 0, drone: 0, brute: 0, titan: 0, gunner: 0 };
+    const counts: Record<EnemyKind, number> = { crawler: 0, walker: 0, drone: 0, brute: 0, titan: 0, gunner: 0, bomber: 0 };
     for (const e of enemies) {
       if (!e.alive) continue;
       const kind = e.def.kind;

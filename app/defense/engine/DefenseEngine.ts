@@ -18,7 +18,7 @@ import { DefenseAudio } from "./audio";
 import { ShopPanel, ShopAction } from "./shop";
 import { buildSky, buildBeams, Embers, PostFX, bakeEnvironment, buildHalos } from "./atmosphere";
 import { ProjectileRenderer } from "./projectiles";
-import { GRENADE } from "./config";
+import { GRENADE, SCATTER, OVERCHARGE } from "./config";
 
 export type TDState = "idle" | "playing" | "paused" | "won" | "lost";
 export type Mode = "weapon" | StructureKind;
@@ -118,6 +118,12 @@ export class DefenseEngine {
   private grenadeHeld = false;
   private grenadeMesh: THREE.Mesh;
   private handHist: { p: THREE.Vector3; t: number }[] = [];
+  /** blaster mode: single bolts or a close-range scatter (right stick click) */
+  private scatter = false;
+  /** seconds of overcharge left (picked-up cell: faster, no heat) */
+  private overcharge = 0;
+  private cellMesh: THREE.InstancedMesh;
+  private cellMat = new THREE.Matrix4();
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -238,6 +244,14 @@ export class DefenseEngine {
       new THREE.MeshStandardMaterial({ color: 0x2a2f24, metalness: 0.5, roughness: 0.5, emissive: 0xff3010, emissiveIntensity: 1.5 }),
     );
     this.grenadeMesh.visible = false;
+    this.cellMesh = new THREE.InstancedMesh(
+      new THREE.OctahedronGeometry(0.22, 0),
+      new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x80ffe0, emissiveIntensity: 2.6 }),
+      32,
+    );
+    this.cellMesh.frustumCulled = false;
+    this.cellMesh.count = 0;
+    this.scene.add(this.cellMesh);
     this.post = new PostFX(this.renderer, this.scene, this.camera, w, h);
     this.arena.sun.castShadow = true;
     this.robots = new RobotRenderer(this.scene, true);
@@ -427,6 +441,7 @@ export class DefenseEngine {
         const dir = this.camera.getWorldDirection(new THREE.Vector3());
         this.launchGrenade(eye.addScaledVector(dir, 0.5), dir.multiplyScalar(13).add(new THREE.Vector3(0, 3, 0)));
       }
+      if (e.code === "KeyR") this.toggleScatter();
       if (e.code === "KeyH") {
         const on = !(this.holstered.right && this.holstered.left);
         this.setHolster("right", on);
@@ -782,6 +797,7 @@ export class DefenseEngine {
     if (hands.right.triggerDown) this.clickQueued = true;
     if (hands.right.aDown) this.cycleMode();
     if (hands.right.bDown && this.mode !== "weapon") this.setMode("weapon");
+    if (hands.right.stickDown) this.toggleScatter();
     if (hands.left.aDown) this.doShop({ t: "wave" }); // X
     // Y: arm a grenade in the left hand (puts the baton away)
     if (hands.left.bDown && !this.grenadeArmed) {
@@ -960,7 +976,8 @@ export class DefenseEngine {
 
     // 3) shooting
     if (this.mode === "weapon" && this.fireHeld && !this.holstered.right && !hover && p.alive && this.fireCd <= 0 && this.overheatT <= 0) {
-      this.fireCd = 1 / BLASTER.rate;
+      const rate = this.scatter ? SCATTER.rate : BLASTER.rate;
+      this.fireCd = 1 / (this.overcharge > 0 ? rate * OVERCHARGE.rateMult : rate);
       this.shoot(origin, dir);
     }
 
@@ -985,7 +1002,39 @@ export class DefenseEngine {
     if (this.inVR) this.vr.hud.setPrompt(this.prompt);
   }
 
+  private toggleScatter() {
+    this.scatter = !this.scatter;
+    this.audio.play("place", undefined, 0.4);
+    if (this.inVR) this.vr.pulse("right", 0.4, 40);
+    this.toast(this.scatter ? "SCATTER MODE — CLOSE RANGE SPREAD" : "BOLT MODE", 1.4);
+    this.pushHud();
+  }
+
   private shoot(origin: THREE.Vector3, dir: THREE.Vector3) {
+    if (this.scatter) {
+      // a cone of pellets: brutal up close, useless at range
+      const muzzle = this.muzzle.getWorldPosition(new THREE.Vector3());
+      const right = new THREE.Vector3().crossVectors(dir, UP).normalize();
+      const up = new THREE.Vector3().crossVectors(right, dir).normalize();
+      let any = false;
+      for (let i = 0; i < SCATTER.pellets; i++) {
+        const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * SCATTER.spread;
+        const d = dir.clone().addScaledVector(right, Math.cos(a) * r).addScaledVector(up, Math.sin(a) * r).normalize();
+        const hit = this.world.raycastEnemy(origin, d, SCATTER.range);
+        const end = d.clone().multiplyScalar(hit ? hit.dist : SCATTER.range).add(origin);
+        this.fx.tracer(muzzle, end, "player");
+        if (hit) {
+          this.hitEnemy(hit.e, SCATTER.damage, d.clone().setY(0).multiplyScalar(0.6));
+          any = true;
+        }
+        if (i === 0) this.shareShot(muzzle, end);
+      }
+      this.audio.play("explode", undefined, 0.35);
+      if (any) this.audio.play("hit", undefined, 0.8);
+      this.addHeat(SCATTER.heat);
+      if (this.inVR) this.vr.pulse("right", 0.7, 60);
+      return;
+    }
     const hit = this.world.raycastEnemy(origin, dir, BLASTER.range);
     const muzzle = this.muzzle.getWorldPosition(new THREE.Vector3());
     const end = new THREE.Vector3().copy(dir).multiplyScalar(hit ? hit.dist : BLASTER.range).add(origin);
@@ -1007,15 +1056,20 @@ export class DefenseEngine {
       this.hitEnemy(hit.e, BLASTER.damage);
       this.audio.play("hit", end, 0.7);
     }
-    this.heat += BLASTER.heatPerShot;
+    this.addHeat(BLASTER.heatPerShot);
+    if (this.inVR) this.vr.pulse("right", 0.25, 25);
+    else this.blaster.position.z = -0.36; // recoil kick
+  }
+
+  private addHeat(h: number) {
+    if (this.overcharge > 0) return; // overcharged: no heat at all
+    this.heat += h;
     if (this.heat >= 1) {
       this.heat = 1;
       this.overheatT = BLASTER.overheatLock;
       this.audio.play("overheat", undefined, 0.8);
       this.toast("BLASTER OVERHEATED", 1.4);
     }
-    if (this.inVR) this.vr.pulse("right", 0.25, 25);
-    else this.blaster.position.z = -0.36; // recoil kick
   }
 
   private meleeFlat() {
@@ -1272,6 +1326,15 @@ export class DefenseEngine {
         this.fx.burst(ev.from, 12, 0x80c0ff, 4, 0.4);
         this.audio.play("zap", ev.from, 1);
         this.audio.play("bigExplode", ev.from, 0.25);
+        break;
+      case "overcharge":
+        if (ev.id !== this.myId) break;
+        this.overcharge = OVERCHARGE.duration;
+        this.heat = 0;
+        this.overheatT = 0;
+        this.audio.play("waveClear", undefined, 0.7);
+        this.toast("OVERCHARGED — RAPID FIRE, NO HEAT", 2.5);
+        if (this.inVR) this.vr.pulse("both", 0.6, 150);
         break;
       case "podLand": {
         this.fx.explode(ev.at, 1.6);
@@ -1578,6 +1641,21 @@ export class DefenseEngine {
     this.robots.update(w.enemies, this.elapsed);
     this.robotFx(dt);
     this.projectiles.update(w.projectiles, w.pods, dt, this.elapsed);
+    // overcharge cells: spinning, bobbing, impossible to miss
+    let nc = 0;
+    for (const c of w.cells) {
+      if (nc >= 32) break;
+      this.qA.setFromAxisAngle(UP, this.elapsed * 3 + c.id);
+      this.vA.set(c.pos.x, 0.45 + Math.sin(this.elapsed * 3 + c.id) * 0.1, c.pos.z);
+      this.cellMat.compose(this.vA, this.qA, this.vDir.set(1, 1.4, 1));
+      this.cellMesh.setMatrixAt(nc++, this.cellMat);
+    }
+    this.cellMesh.count = nc;
+    this.cellMesh.instanceMatrix.needsUpdate = true;
+    if (this.overcharge > 0) {
+      this.overcharge = Math.max(0, this.overcharge - dt);
+      this.blasterCoil.emissive.setRGB(0.5, 1, 0.9);
+    }
     if (this.inVR) this.me.headY = camPos.y;
     this.updateAvatars(dt);
     this.structures.highlight(this.state === "playing" ? this.grabTarget?.id ?? null : null, this.elapsed);
@@ -1685,7 +1763,8 @@ export class DefenseEngine {
             text: p.carrying
               ? `MOVING ${STRUCTURES[p.carrying.kind].name}`
               : this.mode === "weapon"
-                ? this.holstered.right ? "BLASTER HOLSTERED" : `BLASTER${hud.overheated ? " — OVERHEAT" : ""}`
+                ? this.holstered.right ? "BLASTER HOLSTERED"
+                  : `${this.scatter ? "SCATTER" : "BLASTER"}${this.overcharge > 0 ? ` — OVERCHARGE ${Math.ceil(this.overcharge)}s` : hud.overheated ? " — OVERHEAT" : ""}`
                 : `BUILD ${STRUCTURES[this.mode].name} ×${this.me.inventory[this.mode]}`,
             color: "#a0e0ff",
           },

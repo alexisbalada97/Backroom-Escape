@@ -12,7 +12,7 @@ import { World, WorldEvent, Enemy, Structure, Phase, cellX, cellZ, facingAt } fr
  * owns robots, structures, the core, wallets and anything that costs scrap.
  */
 
-const KINDS: EnemyKind[] = ["crawler", "walker", "drone", "brute", "titan", "gunner"];
+const KINDS: EnemyKind[] = ["crawler", "walker", "drone", "brute", "titan", "gunner", "bomber"];
 const PHASES: Phase[] = ["ready", "build", "wave", "won", "lost"];
 const TRACERS = ["turret", "drone", "player"] as const;
 
@@ -57,6 +57,8 @@ export interface TDSnap {
   pj: number[];
   /** pods: id, x, z, altitude */
   pd: number[];
+  /** overcharge cells on the floor: id, x, z */
+  cl: number[];
   /** events since the last snapshot */
   ev: (string | number)[][];
 }
@@ -105,6 +107,8 @@ export function encodeEvent(e: WorldEvent, by = -1): (string | number)[] | null 
       return ["ws", e.wave];
     case "waveClear":
       return ["wc", e.wave, e.bonus];
+    case "overcharge":
+      return ["oc", e.id];
     case "won":
       return ["won"];
     case "lost":
@@ -145,6 +149,8 @@ export function decodeEvent(a: (string | number)[]): { ev: WorldEvent; by: numbe
       return { ev: { t: "waveStart", wave: a[1] as number }, by: -1 };
     case "wc":
       return { ev: { t: "waveClear", wave: a[1] as number, bonus: a[2] as number }, by: -1 };
+    case "oc":
+      return { ev: { t: "overcharge", id: a[1] as number }, by: -1 };
     case "won":
       return { ev: { t: "won" }, by: -1 };
     case "lost":
@@ -190,9 +196,12 @@ export function encodeSnap(w: World, poses: Map<number, TDPlayerSnap>, ev: (stri
   }
   const pd: number[] = [];
   for (const p of w.pods) pd.push(p.id, r2(p.pos.x), r2(p.pos.z), r1(p.y));
+  const cl: number[] = [];
+  for (const c of w.cells) cl.push(c.id, r2(c.pos.x), r2(c.pos.z));
   return {
     pj,
     pd,
+    cl,
     ph: PHASES.indexOf(w.phase),
     w: w.wave,
     bt: r1(w.buildTimer),
@@ -312,6 +321,8 @@ export class Replica {
         life: 1, alive: true,
       });
     }
+    w.cells = [];
+    for (let i = 0; i < (s.cl?.length ?? 0); i += 3) w.cells.push({ id: s.cl[i], pos: new THREE.Vector3(s.cl[i + 1], 0.35, s.cl[i + 2]), life: 1 });
     w.pods = [];
     for (let i = 0; i < s.pd.length; i += 4) {
       w.pods.push({ id: s.pd[i], pos: new THREE.Vector3(s.pd[i + 1], 0, s.pd[i + 2]), y: s.pd[i + 3], kind: "crawler", per: 0, alive: true });

@@ -127,6 +127,12 @@ export const MINE = { trigger: 1.3, radius: 3.4, damage: 190 };
 
 /* ------------------------------- gadgets ------------------------------- */
 
+export const BOMBER = { radius: 3.2 };
+/** blaster alt mode (right stick click): a close-range spread */
+export const SCATTER = { pellets: 7, spread: 0.11, damage: 9, rate: 1.7, heat: 0.3, range: 16 };
+/** overcharge cells dropped by robots: grab one for rapid fire with no heat */
+export const OVERCHARGE = { chance: 0.07, duration: 10, rateMult: 1.8, pickupRadius: 1.4, life: 20 };
+
 /** grenades: bought in packs at the terminal, thrown with your real arm in VR */
 export const GRENADE = { cost: 60, pack: 3, radius: 3.6, damage: 150, fuse: 3.5 };
 /** gunner bolts: slow enough to see coming and step (or duck) out of the way */
@@ -138,7 +144,7 @@ export const SHIELD = { radius: 5.5, pool: 350, regen: 22, regenDelay: 3 };
 
 /* ------------------------------- enemies ------------------------------ */
 
-export type EnemyKind = "crawler" | "walker" | "drone" | "brute" | "titan" | "gunner";
+export type EnemyKind = "crawler" | "walker" | "drone" | "brute" | "titan" | "gunner" | "bomber";
 
 export interface EnemyDef {
   kind: EnemyKind;
@@ -165,6 +171,8 @@ export const ENEMIES: Record<EnemyKind, EnemyDef> = {
   brute: { kind: "brute", hp: 480, speed: 1.15, damage: 48, attackEvery: 1.5, structureMult: 2.2, reward: 25, radius: 0.95, air: false, attackRange: 1.8 },
   // stops at range and shoots slow bolts at players (dodgeable), then structures, then the core
   gunner: { kind: "gunner", hp: 80, speed: 1.8, damage: 10, attackEvery: 2.0, structureMult: 1, reward: 10, radius: 0.55, air: false, attackRange: 11 },
+  // runs at the nearest player or defense and blows itself up — kill it at range
+  bomber: { kind: "bomber", hp: 40, speed: 4.0, damage: 70, attackEvery: 1, structureMult: 1.5, reward: 7, radius: 0.5, air: false, attackRange: 1.4 },
   titan: { kind: "titan", hp: 5200, speed: 0.85, damage: 130, attackEvery: 2.1, structureMult: 2.5, reward: 300, radius: 1.7, air: false, attackRange: 2.6 },
 };
 
@@ -210,6 +218,7 @@ export const WAVES: WaveGroup[][] = [
   ],
   [
     { kind: "crawler", count: 18, every: 0.7, delay: 0 },
+    { kind: "bomber", count: 4, every: 3, delay: 6 },
     { kind: "gunner", count: 5, every: 3, delay: 4 },
     { kind: "brute", count: 2, every: 8, delay: 10 },
   ],
@@ -221,6 +230,7 @@ export const WAVES: WaveGroup[][] = [
   ],
   [
     { kind: "crawler", count: 24, every: 0.55, delay: 0 },
+    { kind: "bomber", drop: true, per: 3, count: 2, every: 8, delay: 12 },
     { kind: "gunner", count: 6, every: 2.5, delay: 3 },
     { kind: "brute", drop: true, per: 1, count: 3, every: 6, delay: 8 },
   ],
@@ -232,6 +242,7 @@ export const WAVES: WaveGroup[][] = [
   ],
   [
     { kind: "crawler", count: 32, every: 0.45, delay: 0 },
+    { kind: "bomber", count: 8, every: 2, delay: 5 },
     { kind: "drone", count: 10, every: 1.6, delay: 6 },
     { kind: "gunner", drop: true, per: 2, count: 4, every: 4, delay: 8 },
     { kind: "brute", count: 4, every: 6, delay: 12 },
@@ -244,6 +255,7 @@ export const WAVES: WaveGroup[][] = [
   ],
   [
     { kind: "titan", count: 1, every: 1, delay: 4 },
+    { kind: "bomber", count: 8, every: 2.5, delay: 6 },
     { kind: "crawler", count: 26, every: 0.6, delay: 0 },
     { kind: "drone", count: 10, every: 1.5, delay: 10 },
     { kind: "gunner", drop: true, per: 3, count: 4, every: 5, delay: 12 },

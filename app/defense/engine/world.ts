@@ -2,7 +2,7 @@ import * as THREE from "three";
 import {
   CELL, GRID, HALF, CORE_HP, START_SCRAP, BUILD_TIME, WAVE_BONUS_BASE, WAVE_BONUS_PER,
   ENEMIES, EnemyDef, EnemyKind, HP_SCALE_PER_WAVE, WAVES, STRUCTURES, StructureKind,
-  TURRET, TESLA, SHIELD, SENTRY, RAILGUN, MINE, GRENADE, BOLT, POD, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
+  TURRET, TESLA, SHIELD, SENTRY, RAILGUN, MINE, GRENADE, BOLT, POD, BOMBER, OVERCHARGE, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
   teamScale,
 } from "./config";
 
@@ -74,6 +74,7 @@ export type WorldEvent =
   | { t: "waveClear"; wave: number; bonus: number }
   | { t: "rail"; from: THREE.Vector3; to: THREE.Vector3 }
   | { t: "podLand"; at: THREE.Vector3 }
+  | { t: "overcharge"; id: number }
   | { t: "won" }
   | { t: "lost" };
 
@@ -204,6 +205,7 @@ export function hitSphere(e: Enemy): { y: number; r: number } {
     case "brute": return { y: 1.45, r: 1.1 };
     case "titan": return { y: 2.7, r: 1.9 };
     case "gunner": return { y: 1.15, r: 0.7 };
+    case "bomber": return { y: 0.45, r: 0.55 };
   }
 }
 
@@ -224,6 +226,8 @@ export class World {
   enemies: Enemy[] = [];
   structures: Structure[] = [];
   projectiles: Projectile[] = [];
+  /** overcharge cells lying on the floor */
+  cells: { id: number; pos: THREE.Vector3; life: number }[] = [];
   pods: Pod[] = [];
   events: WorldEvent[] = [];
 
@@ -472,6 +476,7 @@ export class World {
     this.updateStructures(dt);
     this.updateProjectiles(dt);
     this.updatePods(dt);
+    this.updateCells(dt);
     // drop the dead (keep arrays small; structures keep their slots via occ rebuild)
     if (this.enemies.length > 80) this.enemies = this.enemies.filter((e) => e.alive);
   }
@@ -529,6 +534,9 @@ export class World {
 
   private killEnemy(e: Enemy) {
     e.alive = false;
+    if (Math.random() < OVERCHARGE.chance * (e.def.kind === "brute" || e.def.kind === "titan" ? 6 : 1)) {
+      this.cells.push({ id: this.nextId++, pos: new THREE.Vector3(e.pos.x, 0.35, e.pos.z), life: OVERCHARGE.life });
+    }
     this.kills++;
     this.payout(e.def.reward);
     const at = new THREE.Vector3(e.pos.x, hitSphere(e).y, e.pos.z);
@@ -696,6 +704,7 @@ export class World {
 
   private updateGround(e: Enemy, dt: number) {
     const def = e.def;
+    if (def.kind === "bomber" && this.bomberRun(e, dt)) return;
     if (def.kind === "gunner" && this.gunnerFire(e, dt)) {
       this.collide(e.pos, def.radius * 0.8);
       return;
@@ -1020,6 +1029,54 @@ export class World {
       this.projectiles.push({ id: this.nextId++, kind: "bolt", pos: from, vel, life: 4, alive: true });
     }
     return true;
+  }
+
+  /** bomber: sprint at the nearest player or defense within 14 m; detonate on contact */
+  private bomberRun(e: Enemy, dt: number): boolean {
+    let tx = 0, tz = 0, best = 14;
+    let found = false;
+    for (const p of this.players.values()) {
+      if (!p.alive || !p.present) continue;
+      const d = Math.hypot(p.pos.x - e.pos.x, p.pos.z - e.pos.z);
+      if (d < best) { best = d; tx = p.pos.x; tz = p.pos.z; found = true; }
+    }
+    for (const st of this.structures) {
+      if (!st.alive || st.kind === "mine") continue;
+      const d = Math.hypot(st.pos.x - e.pos.x, st.pos.z - e.pos.z);
+      if (d < best) { best = d; tx = st.pos.x; tz = st.pos.z; found = true; }
+    }
+    const core = Math.hypot(e.pos.x, e.pos.z) - CORE_RADIUS;
+    if (core < best) { best = core; tx = 0; tz = 0; found = core < 14; }
+    if (!found) return false; // nothing near: follow the flow field like everyone else
+    if (best < e.def.attackRange + 0.3) {
+      e.alive = false;
+      this.blast(new THREE.Vector3(e.pos.x, 0.5, e.pos.z), BOMBER.radius, e.def.damage, true);
+      if (core < BOMBER.radius) this.hitCore(e.def.damage);
+      return true;
+    }
+    const dx = tx - e.pos.x, dz = tz - e.pos.z, d = Math.hypot(dx, dz) || 1;
+    e.yaw = turnTo(e.yaw, Math.atan2(dx, dz), dt * 10);
+    e.pos.x += ((dx / d) * e.def.speed + e.vel.x) * dt;
+    e.pos.z += ((dz / d) * e.def.speed + e.vel.z) * dt;
+    e.phase += dt * e.def.speed * 3;
+    e.attacking = false;
+    this.collide(e.pos, e.def.radius * 0.8);
+    return true;
+  }
+
+  /** overcharge cells: walk over one to grab it */
+  private updateCells(dt: number) {
+    for (const c of this.cells) {
+      c.life -= dt;
+      for (const p of this.players.values()) {
+        if (!p.alive || !p.present || c.life <= 0) continue;
+        if (Math.hypot(p.pos.x - c.pos.x, p.pos.z - c.pos.z) < OVERCHARGE.pickupRadius) {
+          c.life = 0;
+          this.events.push({ t: "overcharge", id: p.id });
+        }
+      }
+    }
+    if (this.cells.some((c) => c.life <= 0)) this.cells = this.cells.filter((c) => c.life > 0);
   }
 
   /** a player's grenade, thrown with their real arm (VR) */
