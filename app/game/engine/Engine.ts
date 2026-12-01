@@ -1,5 +1,6 @@
 import * as THREE from "three";
-import { CELL, Level, PILLAR } from "./level";
+import { Building, FLOOR_COUNT } from "./building";
+import { CELL, type Fixture, PILLAR } from "./level";
 import { Player } from "./player";
 import { Entity } from "./entity";
 import { GameAudio } from "./audio";
@@ -25,6 +26,9 @@ export interface HudState {
   cheats: string | null;
   /** dev cheat: the minimap overlay, unlocked+toggled the same way as the rest */
   mapCheat: boolean;
+  /** storey the player is on, 0 = ground */
+  floor: number;
+  floorCount: number;
   /** online status line, e.g. "ROOM K7QX2 · 3 INSIDE · 1 TAKEN" — null solo */
   net: string | null;
 }
@@ -45,6 +49,7 @@ interface Target {
   sprint: boolean;
   sneak: boolean;
   torch: boolean;
+  floor: number;
 }
 
 export interface MinimapState {
@@ -56,8 +61,12 @@ export interface MinimapState {
   pillars: Float32Array;
   player: { x: number; z: number; yaw: number };
   pages: { x: number; z: number; collected: boolean }[];
-  exit: { x: number; z: number; open: boolean };
-  /** null while the entity hasn't woken up yet */
+  exit: { x: number; z: number; open: boolean; onThisFloor: boolean };
+  /** the stairwell doorway — the one way off this storey */
+  stair: { x: number; z: number };
+  floor: number;
+  floorCount: number;
+  /** null while the entity hasn't woken up, or when it is on another storey */
   entity: { x: number; z: number } | null;
 }
 
@@ -70,9 +79,21 @@ export interface EngineCallbacks {
   onToast: (msg: string) => void;
 }
 
-const POOL_SIZE = 12;
+/**
+ * Real point lights following the nearest lit fittings. Three.js forward-
+ * renders and unrolls the light loop into every material's shader, so each
+ * one of these is paid per fragment across the whole frame — going from 12
+ * to 6 measured ~15% off the frame time on its own, and the corridor loses
+ * nothing because the far ones were drowned in fog anyway.
+ */
+const POOL_SIZE = 6;
+
+/** Frame budget for the resolution scaler: 60fps with a little headroom. */
+const TARGET_FRAME_MS = 15.5;
+/** Below this we have room to give resolution back. */
+const RELAX_FRAME_MS = 11.5;
 /** real point lights while in VR — each one is paid for twice (two eyes) */
-const VR_POOL_SIZE = 6;
+const VR_POOL_SIZE = 4;
 const NET_HZ = 15;
 const UP = new THREE.Vector3(0, 1, 0);
 /** keys the browser must not act on while playing (Ctrl+S, space scroll…) */
@@ -88,7 +109,7 @@ export class Engine {
 
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
-  private level: Level;
+  private building: Building;
   private player: Player;
   private entity: Entity;
   private items: Items;
@@ -106,6 +127,15 @@ export class Engine {
   private startedAt = 0;
 
   private lightPool: THREE.PointLight[] = [];
+  /** reusable nearest-fixture slots — see updateFixtures */
+  private lightSlots: { f: Fixture | null; d: number; mult: number }[] = [];
+  /**
+   * The shaft is lit separately from the storeys. Its battens are not part of
+   * any floor's fixture set — the shaft spans all of them — so it gets a
+   * small dedicated pair of lights that only wake up when you are in there.
+   */
+  private stairLights: THREE.PointLight[] = [];
+  private stairLightPositions: THREE.Vector3[] = [];
   private fixtureMult: Float32Array;
   private fixtureBurst = new Map<number, number>();
   /** dead fixtures temporarily sputtering alive — index -> seconds left */
@@ -113,9 +143,11 @@ export class Engine {
   private nextAmbientEvent = 18;
   private hudTimer = 0;
   private lastPrompt: string | null = null;
-  /** minimap wall/pillar geometry — built once, reused every HUD push */
+  /** minimap wall/pillar geometry per storey — built once, reused every push */
   private minimapWalls: Float32Array = new Float32Array(0);
   private minimapPillars: Float32Array = new Float32Array(0);
+  private minimapWallsByFloor: Float32Array[] = [];
+  private minimapPillarsByFloor: Float32Array[] = [];
 
   /** dev cheats — unlocked by typing "redrum" while playing */
   readonly cheats = {
@@ -182,6 +214,7 @@ export class Engine {
     sprint: false,
     sneak: false,
     torch: false,
+    floor: 0,
   }));
   private entityCtx = {
     playerPos: new THREE.Vector3(),
@@ -191,9 +224,19 @@ export class Engine {
     playerSprinting: false,
     playerSneaking: false,
     flashlightOn: true,
+    playerFloor: 0,
     time: 0,
     observed: undefined as boolean | undefined,
   };
+  /* --- adaptive resolution --- */
+  /** hard ceiling: what this display would like us to render at */
+  private maxPixelRatio = 1;
+  /** what we're actually rendering at right now */
+  private curPixelRatio = 1;
+  /** smoothed frame time driving the scaler */
+  private avgFrameMs = 16;
+  /** seconds until the scaler is allowed to move again */
+  private scaleCooldown = 1.5;
 
   constructor(
     private container: HTMLElement,
@@ -212,15 +255,22 @@ export class Engine {
       powerPreference: "high-performance",
     });
     this.renderer.setSize(width, height, false);
-    // Render at the device's native pixel ratio (capped — phones report 3+).
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    // This renderer is almost entirely fragment-bound, so pixel count is the
+    // single biggest lever on frame time — measured 3.7x between a 1x and a
+    // 2x buffer on the same scene. 1.5 is the ceiling rather than the device's
+    // own ratio (phones report 3+, retina laptops 2); `adaptResolution` then
+    // walks it down from there whenever the machine can't hold the budget.
+    this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.curPixelRatio = this.maxPixelRatio;
+    this.renderer.setPixelRatio(this.curPixelRatio);
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // PCFSoft costs a wide multi-tap filter on every shadowed fragment for a
+    // blur nobody reads in a corridor this dark. Plain PCF looks the same here.
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    // Held down deliberately: at 1.2 the plaster and the honey doors both
-    // clipped to white under every batten, and the corridor lost the colour
-    // that makes it read as a building.
-    this.renderer.toneMappingExposure = 1.02;
+    // The battens were blowing the plaster out to a flat glare; pulled back
+    // so the corridor keeps its cream and the honey of the doors reads.
+    this.renderer.toneMappingExposure = 0.92;
 
     const fogColor = new THREE.Color(0x100c07);
     this.scene.background = fogColor;
@@ -230,36 +280,43 @@ export class Engine {
     // "ground" color lands on downward-facing surfaces, i.e. the ceiling,
     // which in a corridor like this is the brightest thing in frame. The sky
     // color falls on the terrazzo, where the bounce is grey and cold.
-    this.scene.add(new THREE.AmbientLight(0x3a331f, 0.6));
-    this.scene.add(new THREE.HemisphereLight(0x8b8478, 0xffeec7, 0.42));
+    this.scene.add(new THREE.AmbientLight(0x3a331f, 0.34));
+    this.scene.add(new THREE.HemisphereLight(0x8b8478, 0xffeec7, 0.26));
 
-    this.level = new Level(seed);
-    this.level.build(this.scene);
-    this.fixtureMult = new Float32Array(this.level.fixtures.length).fill(-1);
+    this.building = new Building(seed, this.scene);
+    this.building.build();
+    this.stairLightPositions = this.building.stair.lightPositions();
+    this.fixtureMult = new Float32Array(this.building.fixtures.length).fill(-1);
     this.buildMinimapGeometry();
 
-    this.player = new Player(this.level, width / height);
+    this.player = new Player(this.building, width / height);
     this.player.addTo(this.scene);
     if (this.net && this.net.myId > 0) {
       // Don't spawn everyone inside each other.
       const off = [[0, 0], [0.75, 0], [-0.75, 0], [0, 0.75]][this.net.myId % 4];
       this.player.pos.x += off[0];
       this.player.pos.z += off[1];
-      this.level.collide(this.player.pos, 0.32);
+      this.building.collide(this.player.pos, 0.32, 0);
     }
     this.player.onStep = (sprinting) => this.audio.playerStep(sprinting);
 
-    this.entity = new Entity(this.level, seed);
+    this.entity = new Entity(this.building, seed);
     this.entity.addTo(this.scene);
     this.entity.onScreech = () => this.onScreech();
     this.entity.onStep = () => this.onEntityStep();
     this.entity.onKill = () => this.handleKill();
 
-    this.items = new Items(this.level, seed, this.scene);
+    this.items = new Items(this.building, seed, this.scene);
 
     for (let i = 0; i < POOL_SIZE; i++) {
-      const l = new THREE.PointLight(0xffe6b2, 0, 13, 1.8);
+      const l = new THREE.PointLight(0xffe6b2, 0, 11, 1.9);
       this.lightPool.push(l);
+      this.scene.add(l);
+      this.lightSlots.push({ f: null, d: Infinity, mult: 0 });
+    }
+    for (let i = 0; i < 2; i++) {
+      const l = new THREE.PointLight(0xffe9c0, 0, 12, 1.8);
+      this.stairLights.push(l);
       this.scene.add(l);
     }
 
@@ -635,12 +692,13 @@ export class Engine {
         break;
       }
       case "KeyT": {
-        const exit = this.level.exit;
+        const exit = this.building.exit;
         this.player.pos.set(
           exit.doorPos.x + exit.facing.x * 1.6,
-          0,
+          0, // the way out is on the ground floor
           exit.doorPos.z + exit.facing.z * 1.6,
         );
+        this.player.floor = 0;
         this.player.vel.set(0, 0, 0);
         this.player.yaw = Math.atan2(-exit.facing.x, -exit.facing.z) + Math.PI;
         this.toast("TELEPORTED TO THE EXIT DOOR");
@@ -659,10 +717,10 @@ export class Engine {
   /** What you reach for: the torch ray in VR (point at it), the view otherwise. */
   private findReachable() {
     if (this.player.vr) {
-      return this.items.findInteractable(this.player.aimOrigin, this.player.aimDir);
+      return this.items.findInteractable(this.player.aimOrigin, this.player.aimDir, this.player.floor);
     }
     const camDir = this.player.camera.getWorldDirection(this.vCamDir);
-    return this.items.findInteractable(this.player.head, camDir);
+    return this.items.findInteractable(this.player.head, camDir, this.player.floor);
   }
 
   private tryInteract() {
@@ -810,12 +868,17 @@ export class Engine {
       }
 
       this.player.update(dt, t);
+      // Swap storeys in and out of the scene as the player moves between
+      // them. Outside the shaft this is a no-op almost every frame.
+      this.building.updateResidency(this.player.pos.x, this.player.pos.z, this.player.pos.y);
       this.updateInteractionPrompt();
 
       // Walking into the light beyond the open door = escape.
-      const doorDx = this.player.pos.x - this.level.exit.doorPos.x;
-      const doorDz = this.player.pos.z - this.level.exit.doorPos.z;
-      if (this.items.exitOpen && Math.hypot(doorDx, doorDz) < 1.05) {
+      const exitDoor = this.building.exit.doorPos;
+      const doorDx = this.player.pos.x - exitDoor.x;
+      const doorDz = this.player.pos.z - exitDoor.z;
+      if (this.items.exitOpen && this.player.floor === 0 &&
+          Math.hypot(doorDx, doorDz) < 1.05) {
         this.setState("won");
         this.audio.win();
         this.callbacks.onStats({
@@ -856,6 +919,7 @@ export class Engine {
       }
       this.renderer.render(this.scene, this.player.camera);
     } else {
+      this.adaptResolution(dt);
       this.fx.update(t, this.fear, this.glitch, this.beat, this.deathT);
       this.fx.render();
     }
@@ -866,6 +930,41 @@ export class Engine {
       this.pushHud();
     }
   };
+
+  /**
+   * Dynamic resolution. The frame cost here is dominated by how many pixels
+   * we shade, so when a machine can't hold the budget the cheapest thing to
+   * give up is buffer size — a 0.85x buffer is far less noticeable than the
+   * stutter it buys back, and it recovers on its own once the view opens up.
+   *
+   * Moves in coarse steps behind a cooldown: resizing reallocates every
+   * render target in the composer, so thrashing it would cost more than it
+   * saves.
+   */
+  private adaptResolution(dt: number) {
+    // Long frames (tab restored, level built) would yank the scaler down.
+    const sample = Math.min(dt * 1000, 60);
+    this.avgFrameMs += (sample - this.avgFrameMs) * Math.min(1, dt * 3);
+
+    this.scaleCooldown -= dt;
+    if (this.scaleCooldown > 0) return;
+
+    const MIN = 0.6;
+    let next = this.curPixelRatio;
+    if (this.avgFrameMs > TARGET_FRAME_MS && this.curPixelRatio > MIN) {
+      next = Math.max(MIN, this.curPixelRatio - 0.15);
+    } else if (this.avgFrameMs < RELAX_FRAME_MS && this.curPixelRatio < this.maxPixelRatio) {
+      next = Math.min(this.maxPixelRatio, this.curPixelRatio + 0.1);
+    }
+    if (next === this.curPixelRatio) return;
+
+    this.curPixelRatio = next;
+    this.renderer.setPixelRatio(next);
+    this.fx.setSize(this.container.clientWidth, this.container.clientHeight, next);
+    // Give the new resolution time to show up in the average before judging it.
+    this.scaleCooldown = 1.2;
+    this.avgFrameMs = (TARGET_FRAME_MS + RELAX_FRAME_MS) / 2;
+  }
 
   private updateDeath(dt: number) {
     this.deathT = Math.min(1, this.deathT + dt * 0.55);
@@ -953,6 +1052,7 @@ export class Engine {
     if (this.net && !this.net.isHost) {
       ctx.playerPos.copy(this.player.pos);
       ctx.playerHead.copy(this.player.head);
+      ctx.playerFloor = this.player.floor;
       this.entity.puppet(dt, ctx);
       return;
     }
@@ -972,6 +1072,7 @@ export class Engine {
         sprint: this.player.sprinting,
         sneak: this.player.sneaking,
         torch: this.player.flashlightOn,
+        floor: this.player.floor,
       });
     }
     let slot = 0;
@@ -982,8 +1083,9 @@ export class Engine {
       const cp = Math.cos(s.pitch);
       const tg = this.targetPool[slot++];
       tg.id = id;
-      tg.pos.set(x, 0, z);
-      tg.head.set(x, s.hy, z);
+      tg.pos.set(x, s.y, z);
+      tg.head.set(x, s.y + s.hy, z);
+      tg.floor = s.fl;
       tg.dir.set(-Math.sin(s.yaw) * cp, Math.sin(s.pitch), -Math.cos(s.yaw) * cp);
       tg.speed = s.v;
       tg.sprint = s.r === 1;
@@ -1002,13 +1104,15 @@ export class Engine {
     let bestScore = Infinity;
     let observed = false;
     for (const tg of targets) {
-      const los = this.entity.hasLOS(tg.pos);
-      const score = this.entity.pos.distanceTo(tg.pos) * (los ? 1 : 2);
+      const los = this.entity.hasLOS(tg.pos, tg.floor);
+      // prefer whoever shares its storey, then whoever it can see
+      const score = this.entity.pos.distanceTo(tg.pos) * (los ? 1 : 2) *
+        (tg.floor === this.entity.floor ? 1 : 3);
       if (score < bestScore) {
         bestScore = score;
         best = tg;
       }
-      if (this.entity.watchedBy(tg.pos, tg.dir, tg.torch, los)) observed = true;
+      if (this.entity.watchedBy(tg.pos, tg.dir, tg.torch, tg.floor, los)) observed = true;
     }
     this.entityTargetId = best.id;
     ctx.playerPos.copy(best.pos);
@@ -1018,6 +1122,7 @@ export class Engine {
     ctx.playerSprinting = best.sprint;
     ctx.playerSneaking = best.sneak;
     ctx.flashlightOn = best.torch;
+    ctx.playerFloor = best.floor;
     ctx.observed = this.net ? observed : undefined;
     this.entity.update(dt, ctx);
   }
@@ -1053,7 +1158,7 @@ export class Engine {
           this.applyRemoteSnap(p);
         }
         for (const id of [...this.remotes.keys()]) if (!seen.has(id)) this.dropRemote(id);
-        if (msg.e) this.entity.netApply(msg.e.st, msg.e.x, msg.e.z, msg.e.h, msg.e.fr === 1);
+        if (msg.e) this.entity.netApply(msg.e.st, msg.e.x, msg.e.y, msg.e.z, msg.e.h, msg.e.fl, msg.e.fr === 1);
         break;
       }
       case "act":
@@ -1116,7 +1221,7 @@ export class Engine {
   }
 
   private updateRemotes(dt: number) {
-    for (const av of this.remotes.values()) av.update(dt);
+    for (const av of this.remotes.values()) av.update(dt, this.player.pos.y);
   }
 
   private netTick(dt: number) {
@@ -1142,7 +1247,9 @@ export class Engine {
       id: this.myId,
       x: r2(p.pos.x),
       z: r2(p.pos.z),
-      hy: r2(p.head.y || 1.62),
+      y: r2(p.pos.y),
+      fl: p.floor,
+      hy: r2(p.head.y ? p.head.y - p.pos.y : 1.62),
       yaw: r3(p.yaw),
       pitch: r3(p.pitch),
       ty: r3(Math.atan2(-p.aimDir.x, -p.aimDir.z)),
@@ -1159,7 +1266,9 @@ export class Engine {
   /* --------------------------- light orchestra --------------------------- */
 
   private updateFixtures(t: number, dt: number) {
-    const fixtures = this.level.fixtures;
+    // Only the storeys actually in the scene — a batten three floors up has
+    // nothing to light and nothing to be seen by.
+    const fixtures = this.building.floors[this.player.floor].fixtures;
     const playerPos = this.player.pos;
     const entityActive = this.entity.state !== "dormant";
 
@@ -1197,11 +1306,22 @@ export class Engine {
       }
     }
 
-    const candidates: { f: (typeof fixtures)[number]; d: number; mult: number }[] = [];
+    // Kept as a reusable insertion-sorted top-N rather than "collect every
+    // candidate into fresh objects, then sort". At 60fps the old version
+    // handed the collector a few thousand short-lived objects a second, and
+    // the resulting pauses landed as exactly the stutter you feel walking.
+    const slots = this.lightSlots;
+    let slotCount = 0;
     this.nearestLitSq = Infinity;
 
+    const floorY = this.building.floors[this.player.floor].baseY;
     for (const f of fixtures) {
-      const dSq = f.pos.distanceToSquared(playerPos);
+      // Fixture positions are storey-local; lift them to compare with the
+      // player, who lives in world space now that the building has height.
+      const dy = f.pos.y + floorY - playerPos.y;
+      const ddx = f.pos.x - playerPos.x;
+      const ddz = f.pos.z - playerPos.z;
+      const dSq = ddx * ddx + ddz * ddz + dy * dy;
       if (f.state !== "off" && dSq < this.nearestLitSq) this.nearestLitSq = dSq;
       if (dSq > 676) continue; // beyond fog (26m) — irrelevant this frame
 
@@ -1260,37 +1380,88 @@ export class Engine {
       // Update instanced panel color only when it changed noticeably.
       if (Math.abs(mult - this.fixtureMult[f.index]) > 0.025) {
         this.fixtureMult[f.index] = mult;
-        this.level.setFixtureColor(
-          f.index,
+        f.owner.setFixtureColor(
+          f.localIndex,
           f.base[0] * mult,
           f.base[1] * mult,
           f.base[2] * mult,
         );
       }
 
-      if (mult > 0.04 && (f.state !== "off" || this.fixtureFlare.has(f.index)))
-        candidates.push({ f, d: dSq, mult });
+      if (mult > 0.04 && (f.state !== "off" || this.fixtureFlare.has(f.index))) {
+        // Insert into the nearest-N list; anything farther than the current
+        // worst is dropped without touching memory.
+        if (slotCount < POOL_SIZE || dSq < slots[slotCount - 1].d) {
+          let at = Math.min(slotCount, POOL_SIZE - 1);
+          while (at > 0 && slots[at - 1].d > dSq) {
+            const prev = slots[at - 1];
+            const cur = slots[at];
+            cur.f = prev.f;
+            cur.d = prev.d;
+            cur.mult = prev.mult;
+            at--;
+          }
+          const s = slots[at];
+          s.f = f;
+          s.d = dSq;
+          s.mult = mult;
+          if (slotCount < POOL_SIZE) slotCount++;
+        }
+      }
     }
 
     // Assign the real point lights to the nearest glowing fixtures.
-    candidates.sort((a, b) => a.d - b.d);
     for (let i = 0; i < POOL_SIZE; i++) {
       const light = this.lightPool[i];
-      const c = i < this.poolActive ? candidates[i] : undefined;
-      if (c) {
-        light.position.set(c.f.pos.x, c.f.pos.y - 0.18, c.f.pos.z);
-        light.intensity = 10.5 * c.mult;
+      if (i < slotCount && i < this.poolActive) {
+        const c = slots[i];
+        const f = c.f!;
+        light.position.set(f.pos.x, f.owner.baseY + f.pos.y - 0.18, f.pos.z);
+        light.intensity = 6.4 * c.mult;
         // light color tracks the panel so anomaly zones wash the room
-        light.color.setRGB(c.f.base[0] * 0.53, c.f.base[1] * 0.53, c.f.base[2] * 0.54);
+        light.color.setRGB(f.base[0] * 0.53, f.base[1] * 0.53, f.base[2] * 0.54);
       } else {
         light.intensity = 0;
       }
     }
 
+    this.updateStairLights();
+
     // Entity interference with the flashlight.
     if (entityActive) {
       const d = this.entity.pos.distanceTo(playerPos);
       this.player.flashlightInterference = d < 9 ? (1 - d / 9) * 0.85 : 0;
+    }
+  }
+
+  /**
+   * Light the two nearest landings when the player is in or at the shaft,
+   * and switch off entirely otherwise so they cost nothing on a normal floor.
+   */
+  private updateStairLights() {
+    const p = this.player.pos;
+    const near = this.building.stair.contains(p.x, p.z) ||
+      this.building.stair.doorwayDistanceSq(p.x, p.z) < 36;
+    if (!near) {
+      for (const l of this.stairLights) l.intensity = 0;
+      return;
+    }
+    let bestA = -1, bestB = -1;
+    let dA = Infinity, dB = Infinity;
+    for (let i = 0; i < this.stairLightPositions.length; i++) {
+      const d = this.stairLightPositions[i].distanceToSquared(p);
+      if (d < dA) { dB = dA; bestB = bestA; dA = d; bestA = i; }
+      else if (d < dB) { dB = d; bestB = i; }
+    }
+    const pick = [bestA, bestB];
+    for (let i = 0; i < this.stairLights.length; i++) {
+      const idx = pick[i];
+      if (idx >= 0) {
+        this.stairLights[i].position.copy(this.stairLightPositions[idx]);
+        this.stairLights[i].intensity = 5.4;
+      } else {
+        this.stairLights[i].intensity = 0;
+      }
     }
   }
 
@@ -1349,9 +1520,21 @@ export class Engine {
 
   /* ------------------------------ minimap ------------------------------ */
 
-  /** Wall/pillar layout for the minimap — computed once, the maze never changes mid-run. */
+  /**
+   * Wall/pillar layout for the minimap, one set per storey — built once, no
+   * maze changes mid-run. The HUD is handed whichever storey you are on.
+   */
   private buildMinimapGeometry() {
-    const lvl = this.level;
+    for (const lvl of this.building.floors) {
+      const { walls, pillars } = this.minimapForLevel(lvl);
+      this.minimapWallsByFloor.push(walls);
+      this.minimapPillarsByFloor.push(pillars);
+    }
+    this.minimapWalls = this.minimapWallsByFloor[0];
+    this.minimapPillars = this.minimapPillarsByFloor[0];
+  }
+
+  private minimapForLevel(lvl: Building["floors"][number]) {
     const S = lvl.size;
     const half = CELL / 2;
     const walls: number[] = [];
@@ -1369,15 +1552,16 @@ export class Engine {
         walls.push(lvl.worldX(x) - half, wz, lvl.worldX(x) + half, wz);
       }
     }
-    this.minimapWalls = new Float32Array(walls);
-
     const pillars: number[] = [];
     for (let z = 0; z < S; z++) {
       for (let x = 0; x < S; x++) {
         if (lvl.cell(x, z) === PILLAR) pillars.push(lvl.worldX(x), lvl.worldZ(z));
       }
     }
-    this.minimapPillars = new Float32Array(pillars);
+    return {
+      walls: new Float32Array(walls),
+      pillars: new Float32Array(pillars),
+    };
   }
 
   /* ------------------------------- HUD ------------------------------- */
@@ -1405,6 +1589,8 @@ export class Engine {
       cheats: active.length > 0 ? active.join(" · ") : null,
       mapCheat: this.cheats.map,
       net: this.netStatus(),
+      floor: this.player.floor,
+      floorCount: FLOOR_COUNT,
     });
     if (this.player.vr) {
       const objective = !this.items.allCollected
@@ -1423,29 +1609,34 @@ export class Engine {
       }
       this.vr.hud.setStatus({
         objective,
-        pages: `PAGES ${this.items.collected}/${TOTAL_PAGES}`,
+        pages: `PAGES ${this.items.collected}/${TOTAL_PAGES} · ${this.player.floor === 0 ? "GROUND" : `FLOOR ${this.player.floor}`}`,
         stamina: this.player.stamina,
         torch: this.player.flashlightOn,
         sneaking: this.player.sneaking,
         net: this.netStatus(),
       });
     }
+    const floor = this.player.floor;
     this.callbacks.onMinimap({
-      halfExtent: (this.level.size / 2) * CELL,
-      walls: this.minimapWalls,
-      pillars: this.minimapPillars,
+      halfExtent: (this.building.floors[floor].size / 2) * CELL,
+      walls: this.minimapWallsByFloor[floor],
+      pillars: this.minimapPillarsByFloor[floor],
       player: { x: this.player.pos.x, z: this.player.pos.z, yaw: this.player.yaw },
-      pages: this.items.pages.map((p) => ({
-        x: p.basePos.x,
-        z: p.basePos.z,
-        collected: p.collected,
-      })),
+      // Only what is on this storey — a marker for a page one floor up would
+      // just send you walking into a wall.
+      pages: this.items.pages
+        .filter((p) => p.floor === floor)
+        .map((p) => ({ x: p.basePos.x, z: p.basePos.z, collected: p.collected })),
       exit: {
-        x: this.level.exit.doorPos.x,
-        z: this.level.exit.doorPos.z,
+        x: this.building.exit.doorPos.x,
+        z: this.building.exit.doorPos.z,
         open: this.items.exitOpen,
+        onThisFloor: floor === 0,
       },
-      entity: this.entity.state === "dormant"
+      stair: this.building.stair.doorwayWorld(),
+      floor,
+      floorCount: FLOOR_COUNT,
+      entity: this.entity.state === "dormant" || this.entity.floor !== floor
         ? null
         : { x: this.entity.pos.x, z: this.entity.pos.z },
     });

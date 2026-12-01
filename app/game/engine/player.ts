@@ -1,8 +1,15 @@
 import * as THREE from "three";
-import { Level, WALL_H } from "./level";
+import { Building } from "./building";
+import { WALL_H } from "./level";
 
 export const EYE_HEIGHT = 1.62;
 const UP = new THREE.Vector3(0, 1, 0);
+/**
+ * How fast the eye settles onto a new tread height. Fast enough that the
+ * stairs never feel like an elevator, slow enough that the nine risers of a
+ * flight read as a climb rather than a stutter.
+ */
+const STAIR_EASE = 13;
 const RADIUS = 0.32;
 const WALK_SPEED = 2.7;
 const SPRINT_SPEED = 4.7;
@@ -75,19 +82,29 @@ export class Player {
   onStep: ((sprinting: boolean) => void) | null = null;
   onFlashlightToggle: ((on: boolean) => void) | null = null;
 
-  constructor(private level: Level, aspect: number) {
+  /** Storey the player is standing on — drives residency and collision. */
+  floor = 0;
+
+  constructor(private level: Building, aspect: number) {
     this.pos = level.spawn.clone();
-    this.camera = new THREE.PerspectiveCamera(72, aspect, 0.05, 90);
+    // Far plane pulled in to where the fog has already closed: at 55m the
+    // exponential fog leaves ~4% of the original colour, so nothing is lost
+    // visually, and the frustum stops reaching halfway across the maze —
+    // which is what lets the per-tile culling actually reject anything. The
+    // scene background is the fog colour, so the cut is seamless.
+    this.camera = new THREE.PerspectiveCamera(72, aspect, 0.05, 55);
     this.camera.rotation.order = "YXZ";
 
     // Face away from the nearest wall at spawn.
     this.yaw = Math.PI * 0.25;
 
     // Flashlight rides in a rig that lags the camera — hand-held feel.
-    this.flashlight = new THREE.SpotLight(0xfff3d6, 46, 28, 0.4, 0.5, 1.5);
+    this.flashlight = new THREE.SpotLight(0xfff3d6, 30, 24, 0.4, 0.5, 1.5);
     this.flashlight.position.set(0.18, -0.22, 0.05);
     this.flashlight.castShadow = true;
-    this.flashlight.shadow.mapSize.set(1024, 1024);
+    // 512 is plenty for a torch beam: the shadow is soft, close range, and
+    // constantly moving — and it halves the depth pass this light costs.
+    this.flashlight.shadow.mapSize.set(512, 512);
     this.flashlight.shadow.camera.near = 0.2;
     this.flashlight.shadow.camera.far = 20;
     this.flashlight.shadow.bias = -0.004;
@@ -299,7 +316,7 @@ export class Player {
     this.vr = true;
     this.dolly = dolly;
     this.vrYaw = this.yaw;
-    dolly.position.set(this.pos.x, 0, this.pos.z);
+    dolly.position.set(this.pos.x, this.pos.y, this.pos.z);
     dolly.rotation.set(0, this.vrYaw, 0);
     dolly.add(this.camera);
     this.camera.position.set(0, EYE_HEIGHT, 0);
@@ -490,7 +507,20 @@ export class Player {
 
     this.pos.x += this.vel.x * dt;
     this.pos.z += this.vel.z * dt;
-    if (!this.noclip) this.level.collide(this.pos, RADIUS);
+    if (!this.noclip) this.level.collide(this.pos, RADIUS, this.floor);
+
+    // --- vertical: the storey you are on, or the tread you are standing on.
+    // Nothing here jumps or falls — the only relief in the building is the
+    // stairs, so the height is simply queried and eased into. The ease is
+    // what turns nine discrete treads into a climb you feel in the camera
+    // instead of nine teleports.
+    if (!this.noclip) {
+      const target = this.level.groundY(this.pos.x, this.pos.z, this.pos.y);
+      const climbing = Math.abs(target - this.pos.y) > 1e-4;
+      this.pos.y += (target - this.pos.y) * Math.min(1, dt * STAIR_EASE);
+      if (climbing && Math.abs(target - this.pos.y) < 0.004) this.pos.y = target;
+    }
+    this.floor = this.level.floorOf(this.pos.y);
 
     // --- head bob
     const speed = this.speed;
@@ -521,17 +551,19 @@ export class Player {
 
     if (dolly) {
       // Rig follows the (collided) head; snap turns rotate about the head.
+      // Its floor rides the stairs with you: the headset's height is
+      // measured from the rig, so the rig must stand on the tread.
       const sY = Math.sin(this.vrYaw), cY = Math.cos(this.vrYaw);
       offX = cl.x * cY + cl.z * sY;
       offZ = -cl.x * sY + cl.z * cY;
-      dolly.position.set(this.pos.x - offX, 0, this.pos.z - offZ);
+      dolly.position.set(this.pos.x - offX, this.pos.y, this.pos.z - offZ);
       dolly.rotation.set(0, this.vrYaw, 0);
       dolly.updateMatrixWorld(true);
       this.camera.getWorldPosition(this.head);
     } else {
       this.camera.position.set(
         this.pos.x + bobX * Math.cos(this.yaw) + shX,
-        EYE_HEIGHT - this.crouch + bobY + breathe + shY,
+        this.pos.y + EYE_HEIGHT - this.crouch + bobY + breathe + shY,
         this.pos.z + bobX * -Math.sin(this.yaw),
       );
       this.camera.rotation.set(this.pitch, this.yaw, 0);
@@ -566,7 +598,7 @@ export class Player {
       this.aimDir.sub(this.aimOrigin).normalize();
     } else {
       const cosP = Math.cos(this.pitch);
-      this.aimOrigin.set(this.pos.x, EYE_HEIGHT - this.crouch, this.pos.z);
+      this.aimOrigin.set(this.pos.x, this.pos.y + EYE_HEIGHT - this.crouch, this.pos.z);
       this.aimDir.set(-Math.sin(this.yaw) * cosP, Math.sin(this.pitch), -Math.cos(this.yaw) * cosP);
     }
     {
@@ -574,12 +606,12 @@ export class Player {
       const dx = this.aimDir.x;
       const dz = this.aimDir.z;
       for (let d = 0.25; d < DIM_RANGE; d += 0.22) {
-        if (this.level.solidAtWorld(this.aimOrigin.x + dx * d, this.aimOrigin.z + dz * d)) {
+        if (this.level.solidAtWorld(this.aimOrigin.x + dx * d, this.aimOrigin.z + dz * d, this.floor)) {
           aimDist = d;
           break;
         }
       }
-      const eyeY = this.aimOrigin.y;
+      const eyeY = this.aimOrigin.y - this.pos.y; // above this storey's slab
       const dirY = this.aimDir.y;
       if (dirY < -0.05) aimDist = Math.min(aimDist, eyeY / -dirY);
       else if (dirY > 0.05) aimDist = Math.min(aimDist, (WALL_H - eyeY) / dirY);

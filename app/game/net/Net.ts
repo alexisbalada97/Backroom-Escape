@@ -27,7 +27,10 @@ export interface PlayerSnap {
   id: number;
   x: number;
   z: number;
-  /** head height above the floor */
+  /** feet height (stairs / storey) and storey index */
+  y: number;
+  fl: number;
+  /** head height above the feet */
   hy: number;
   /** head yaw / pitch */
   yaw: number;
@@ -49,8 +52,10 @@ export interface PlayerSnap {
 export interface EntitySnap {
   st: string;
   x: number;
+  y: number;
   z: number;
   h: number;
+  fl: number;
   fr: 0 | 1;
 }
 

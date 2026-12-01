@@ -18,8 +18,8 @@ export class RemoteAvatar {
   private lensMat: THREE.MeshStandardMaterial;
   private tag: THREE.Sprite;
 
-  private tgt = { x: 0, z: 0, hy: 1.62, yaw: 0, pitch: 0, ty: 0, tp: 0, v: 0, f: 1, s: 0 };
-  private cur = { x: 0, z: 0, hy: 1.62, yaw: 0, pitch: 0, ty: 0, tp: 0, v: 0 };
+  private tgt = { x: 0, y: 0, z: 0, hy: 1.62, yaw: 0, pitch: 0, ty: 0, tp: 0, v: 0, f: 1, s: 0 };
+  private cur = { x: 0, y: 0, z: 0, hy: 1.62, yaw: 0, pitch: 0, ty: 0, tp: 0, v: 0 };
   private has = false;
   private phase = 0;
   private vDir = new THREE.Vector3();
@@ -115,27 +115,32 @@ export class RemoteAvatar {
 
   apply(s: PlayerSnap) {
     const t = this.tgt;
-    t.x = s.x; t.z = s.z; t.hy = s.hy;
+    t.x = s.x; t.y = s.y; t.z = s.z; t.hy = s.hy;
     t.yaw = s.yaw; t.pitch = s.pitch; t.ty = s.ty; t.tp = s.tp;
     t.v = s.v; t.f = s.f; t.s = s.s;
     this.st = s.st;
     if (!this.has) {
       this.has = true;
-      Object.assign(this.cur, { x: s.x, z: s.z, hy: s.hy, yaw: s.yaw, pitch: s.pitch, ty: s.ty, tp: s.tp });
+      Object.assign(this.cur, { x: s.x, y: s.y, z: s.z, hy: s.hy, yaw: s.yaw, pitch: s.pitch, ty: s.ty, tp: s.tp });
     }
   }
 
   /** world position (feet) — read by the host's entity AI and the fixtures */
   get x() { return this.cur.x; }
   get z() { return this.cur.z; }
+  get y() { return this.cur.y; }
 
   /** Taken or escaped players vanish; everyone else (even in the menu) is there. */
   get present() {
     return this.has && this.st !== "dead" && this.st !== "won";
   }
 
-  update(dt: number) {
-    const show = this.present;
+  /** `viewerY`: the local player's feet height — storeys apart are hidden */
+  update(dt: number, viewerY: number) {
+    // Another storey isn't in the scene at all (residency); don't leave a
+    // figure floating in the void where it was. The stairwell spans about
+    // one storey either way, so that much stays visible.
+    const show = this.present && Math.abs(this.tgt.y - viewerY) < 3.5;
     this.root.visible = show;
     if (!show) {
       this.spot.intensity = 0;
@@ -144,8 +149,9 @@ export class RemoteAvatar {
     const c = this.cur, t = this.tgt;
     const k = Math.min(1, dt * 12);
     // a teleport (respawn, cheat) — snap rather than glide across the maze
-    if (Math.hypot(t.x - c.x, t.z - c.z) > 5) { c.x = t.x; c.z = t.z; }
+    if (Math.hypot(t.x - c.x, t.y - c.y, t.z - c.z) > 5) { c.x = t.x; c.y = t.y; c.z = t.z; }
     c.x += (t.x - c.x) * k;
+    c.y += (t.y - c.y) * k;
     c.z += (t.z - c.z) * k;
     c.hy += (t.hy - c.hy) * k;
     c.v += (t.v - c.v) * k;
@@ -156,7 +162,7 @@ export class RemoteAvatar {
 
     // Body faces where the head looks; height follows a crouch / real squat.
     const crouch = Math.max(0, Math.min(0.6, 1.62 - c.hy));
-    this.root.position.set(c.x, -crouch * 0.5, c.z);
+    this.root.position.set(c.x, c.y - crouch * 0.5, c.z);
     this.root.rotation.y = c.yaw;
     this.head.position.set(0, c.hy + crouch * 0.5 - 0.06, 0);
     this.head.rotation.set(c.pitch, 0, 0, "YXZ");
@@ -176,7 +182,8 @@ export class RemoteAvatar {
     this.spot.position.copy(lensWorld);
     const fwd = this.vFwd.set(0, 0, -1).transformDirection(this.torch.matrixWorld);
     this.spot.target.position.copy(lensWorld).addScaledVector(fwd, 8);
-    this.spot.intensity = on ? 30 : 0;
+    // no shadows: a beam from another landing would shine through the slab
+    this.spot.intensity = on && Math.abs(c.y - viewerY) < 1.5 ? 30 : 0;
   }
 
   dispose() {
