@@ -23,6 +23,8 @@ export class Effects {
   private sparks: THREE.InstancedMesh;
   private sp = Array.from({ length: SPARKS }, () => ({
     p: new THREE.Vector3(), v: new THREE.Vector3(), life: 0, max: 1, size: 0.05, color: new THREE.Color(),
+    /** chunky metal debris (tumbles as a box) vs a glowing spark (thin streak) */
+    debris: false,
   }));
   private spNext = 0;
 
@@ -157,6 +159,7 @@ export class Effects {
       s.life = s.max = life * (0.6 + Math.random() * 0.6);
       s.size = size * (0.6 + Math.random() * 0.8);
       s.color.set(color);
+      s.debris = size >= 0.1 && s.color.r < 0.5;
     }
   }
 
@@ -198,7 +201,15 @@ export class Effects {
       if (s.p.y < 0.02) { s.p.y = 0.02; s.v.multiplyScalar(0.4); s.v.y = Math.abs(s.v.y) * 0.3; }
       const k = Math.max(0, s.life / s.max);
       const sz = k > 0 ? s.size : 0;
-      this.m.makeScale(sz, sz, sz).setPosition(s.p);
+      const sp = s.v.length();
+      if (!s.debris && sp > 0.2) {
+        // sparks are streaks along their motion, not little cubes
+        this.q.setFromUnitVectors(this.zAxis, this.v.copy(s.v).divideScalar(sp));
+        this.m.compose(s.p, this.q, this.s.set(sz * 0.3, sz * 0.3, sz * (1.5 + sp * 0.5)));
+      } else {
+        this.q.setFromAxisAngle(this.zAxis, s.life * 7);
+        this.m.compose(s.p, this.q, this.s.set(sz, sz, sz));
+      }
       this.sparks.setMatrixAt(i, this.m);
       this.sparks.setColorAt(i, this.c.copy(s.color).multiplyScalar(0.4 + k * 1.6));
     }

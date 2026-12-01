@@ -79,6 +79,22 @@ it and the host presses **START**. Desktop and VR players can mix.
 - Online, pausing doesn't stop the robots. The host must keep the tab open
   and in front; if the host leaves, the room ends.
 
+### Look
+
+Night yard under a gradient sky with stars and a dead city skyline (lit
+windows on the facades), floodlight beams, drifting embers, wet puddles,
+painted floor markings and stacks of ribbed shipping containers. The
+reactor throws an energy column into the sky. Robots and defenses are
+built from bevelled parts with a panel-seam texture, and reflect the sky
+through a baked environment map. Everything is still generated in code.
+
+- **Desktop**: bloom, a teal/orange grade and vignette, shadows, muzzle
+  flash lights, camera shake.
+- **VR**: no post-processing (it can't run per eye in WebXR), no shadows,
+  no camera shake; the brightest lights get additive halo sprites instead
+  of bloom. Robots are instanced per part, so a full horde is ~90 draw
+  calls regardless of how many are alive.
+
 Balance was tuned with headless full-game simulations of
 `app/defense/engine/world.ts`. Roughly: with no defenses the core falls
 on wave 1; only shooting, wave 4–5; only building, wave 2–5; building and
