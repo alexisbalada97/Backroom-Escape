@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { Structure } from "./world";
+import { facingAt, type Structure } from "./world";
 import { SHIELD, StructureKind } from "./config";
 
 /** Meshes for placed defenses, plus the placement ghost. */
@@ -8,6 +8,26 @@ const steel = new THREE.MeshStandardMaterial({ color: 0x7a828b, metalness: 0.55,
 const dark = new THREE.MeshStandardMaterial({ color: 0x34383e, metalness: 0.5, roughness: 0.5 });
 const concrete = new THREE.MeshStandardMaterial({ color: 0x8a8780, roughness: 0.9 });
 const hazard = new THREE.MeshStandardMaterial({ color: 0xc9a227, roughness: 0.6 });
+
+/**
+ * The yellow grab bar on every defense's back (local -z, the core side).
+ * Grab it with a free hand (VR grip / E on desktop) to move the defense.
+ */
+function addHandle(root: THREE.Group): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({ color: 0xe8c040, emissive: 0xe8c040, emissiveIntensity: 0.15, roughness: 0.5 });
+  const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.42, 8).rotateZ(Math.PI / 2), mat);
+  bar.position.set(0, 0.95, -0.62);
+  root.add(bar);
+  for (const sx of [-0.21, 0.21]) {
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.04, 0.18), mat);
+    post.position.set(sx, 0.95, -0.54);
+    root.add(post);
+  }
+  const strut = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.75, 0.05), dark);
+  strut.position.set(0, 0.55, -0.5);
+  root.add(strut);
+  return mat;
+}
 
 function shadowed<T extends THREE.Object3D>(o: T, on: boolean): T {
   o.traverse((c) => {
@@ -97,6 +117,7 @@ export function buildModel(kind: StructureKind): { root: THREE.Group; head?: THR
 
 class StructureView {
   readonly root: THREE.Group;
+  private handleMat: THREE.MeshStandardMaterial;
   private head?: THREE.Object3D;
   private glow?: THREE.MeshStandardMaterial;
   private dome?: THREE.Mesh;
@@ -107,12 +128,14 @@ class StructureView {
 
   constructor(public s: Structure, scene: THREE.Scene, shadows: boolean) {
     const m = buildModel(s.kind);
+    this.handleMat = addHandle(m.root);
     this.root = shadowed(m.root, shadows);
     if (m.dome) { m.dome.castShadow = false; m.dome.receiveShadow = false; }
     this.head = m.head;
     this.glow = m.glow;
     this.dome = m.dome;
     this.root.position.copy(s.pos);
+    this.root.rotation.y = s.yaw;
     // little health bar, shown only when hurt
     this.barBg = new THREE.Mesh(
       new THREE.PlaneGeometry(1.0, 0.1),
@@ -129,9 +152,14 @@ class StructureView {
     this.domeFlash = 1;
   }
 
+  /** light the handle up when it can be grabbed right now */
+  setGrabbable(on: boolean, time: number) {
+    this.handleMat.emissiveIntensity = on ? 0.9 + Math.sin(time * 8) * 0.4 : 0.15;
+  }
+
   update(dt: number, camPos: THREE.Vector3, time: number) {
     const s = this.s;
-    if (this.head) this.head.rotation.y = s.aim;
+    if (this.head) this.head.rotation.y = s.aim - s.yaw; // aim is world space
     if (this.glow) {
       this.pulse += dt;
       const base = s.kind === "tesla" ? 1.2 + Math.sin(this.pulse * 9) * 0.4 : 1.4;
@@ -151,7 +179,7 @@ class StructureView {
       this.bar.scale.x = Math.max(0.001, f);
       (this.bar.material as THREE.MeshBasicMaterial).color.setHex(f > 0.5 ? 0x60e070 : f > 0.25 ? 0xe0c040 : 0xe04040);
       // billboard toward the viewer (yaw only, in the root's frame)
-      const yaw = Math.atan2(camPos.x - s.pos.x, camPos.z - s.pos.z);
+      const yaw = Math.atan2(camPos.x - s.pos.x, camPos.z - s.pos.z) - s.yaw;
       this.barBg.rotation.y = this.bar.rotation.y = yaw;
     }
   }
@@ -188,6 +216,11 @@ export class StructureRenderer {
         this.views.delete(id);
       } else v.update(dt, camPos, time);
     }
+  }
+
+  /** highlight the handle of the structure with this id (or none) */
+  highlight(id: number | null, time: number) {
+    for (const v of this.views.values()) v.setGrabbable(v.s.id === id, time);
   }
 
   shieldHit(at: THREE.Vector3) {
@@ -230,6 +263,7 @@ export class Ghost {
       this.model?.removeFromParent();
       const m = buildModel(kind);
       m.dome?.removeFromParent(); // the dome would wash out the whole view
+      addHandle(m.root);
       this.model = m.root;
       this.root.add(this.model);
       this.kind = kind;
@@ -243,6 +277,7 @@ export class Ghost {
       });
     }
     this.root.position.set(x, 0, z);
+    this.root.rotation.y = facingAt(x, z);
     this.root.visible = true;
   }
 }

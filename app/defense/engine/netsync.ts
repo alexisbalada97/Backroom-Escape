@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { ENEMIES, EnemyKind, SHOP_ORDER, StructureKind } from "./config";
-import { World, WorldEvent, Enemy, Structure, Phase, cellX, cellZ } from "./world";
+import { World, WorldEvent, Enemy, Structure, Phase, cellX, cellZ, facingAt } from "./world";
 
 /**
  * Reactor Siege online: the host runs the World and ships it ~15×/s; guests
@@ -35,6 +35,8 @@ export interface TDPlayerSnap {
   rt?: number;
   sc?: number;
   inv?: number[];
+  /** what they're moving: [kind index, hp] */
+  cr?: [number, number] | null;
 }
 
 export interface TDSnap {
@@ -61,7 +63,8 @@ export type TDMsg =
   | { t: "wave" }
   | { t: "dmg"; id: number; a: number; kx: number; kz: number }
   | { t: "shot"; f: number[]; to: number[] }
-  | { t: "res"; ok: boolean; what: "buy" | "place"; kind: StructureKind }
+  | { t: "pickup"; id: number }
+  | { t: "res"; ok: boolean; what: "buy" | "place" | "pickup"; kind: StructureKind }
   | { t: "left"; id: number };
 
 const r1 = (v: number) => Math.round(v * 10) / 10;
@@ -168,6 +171,7 @@ export function encodeSnap(w: World, poses: Map<number, TDPlayerSnap>, ev: (stri
       rt: r1(p.respawnT),
       sc: r1(p.scrap),
       inv: SHOP_ORDER.map((k) => p.inventory[k]),
+      cr: p.carrying ? [SHOP_ORDER.indexOf(p.carrying.kind), Math.ceil(p.carrying.hp)] : null,
     });
   }
   return {
@@ -213,6 +217,7 @@ export class Replica {
       st.respawnT = p.rt ?? 0;
       st.scrap = p.sc ?? st.scrap;
       if (p.inv) SHOP_ORDER.forEach((k, i) => (st.inventory[k] = p.inv![i]));
+      st.carrying = p.cr ? { kind: SHOP_ORDER[p.cr[0]], hp: p.cr[1], maxHp: p.cr[1] } : null;
       if (p.id !== myId) {
         st.pos.set(p.x, 0, p.z);
         this.poses.set(p.id, p);
@@ -263,9 +268,10 @@ export class Replica {
       let st = old.get(id);
       if (!st) {
         const gx = s.ss[i + 2], gz = s.ss[i + 3];
+        const x = cellX(gx), z = cellZ(gz);
         st = {
-          id, kind: SHOP_ORDER[s.ss[i + 1]], gx, gz, pos: new THREE.Vector3(cellX(gx), 0, cellZ(gz)),
-          hp: 0, maxHp: 0, cd: 0, aim: 0, pool: 0, lastHit: -100, alive: true,
+          id, kind: SHOP_ORDER[s.ss[i + 1]], gx, gz, pos: new THREE.Vector3(x, 0, z),
+          hp: 0, maxHp: 0, cd: 0, yaw: facingAt(x, z), aim: 0, pool: 0, lastHit: -100, alive: true,
         };
       }
       st.hp = s.ss[i + 4];

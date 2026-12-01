@@ -47,7 +47,9 @@ export interface Structure {
   hp: number;
   maxHp: number;
   cd: number;
-  /** turret head yaw (renderer) */
+  /** which way it faces: always outward, away from the core (front = toward the robots) */
+  yaw: number;
+  /** turret head yaw, world space (renderer) */
   aim: number;
   /** shield pool */
   pool: number;
@@ -113,6 +115,8 @@ export interface PlayerState {
   scrap: number;
   /** bought, carried, not yet placed */
   inventory: Record<StructureKind, number>;
+  /** a placed defense picked up to be moved — keeps its damage */
+  carrying: { kind: StructureKind; hp: number; maxHp: number } | null;
 }
 
 export function newPlayer(id: number): PlayerState {
@@ -126,9 +130,26 @@ export function newPlayer(id: number): PlayerState {
     present: true,
     scrap: START_SCRAP,
     inventory: { barricade: 0, turret: 0, tesla: 0, shield: 0 },
+    carrying: null,
   };
 }
 export const CORE_RADIUS = 1.7;
+
+/** defenses face away from the core */
+export function facingAt(x: number, z: number) {
+  return Math.atan2(x, z);
+}
+
+/** where the grab handle on a defense's back is (world space) */
+export function handlePos(s: Structure, out = new THREE.Vector3()) {
+  return out.set(s.pos.x - Math.sin(s.yaw) * 0.62, 0.95, s.pos.z - Math.cos(s.yaw) * 0.62);
+}
+
+/** is (x, z) on the back (core-facing) side of the defense? */
+export function isBehind(s: Structure, x: number, z: number) {
+  const fx = Math.sin(s.yaw), fz = Math.cos(s.yaw);
+  return (x - s.pos.x) * fx + (z - s.pos.z) * fz < -0.15;
+}
 
 export function cellX(gx: number) {
   return -HALF + (gx + 0.5) * CELL;
@@ -317,21 +338,29 @@ export class World {
   }
 
   /** place one item from `who`'s bag */
+  /**
+   * Place a defense for `who`: the one they're moving if it matches,
+   * otherwise one from their bag.
+   */
   place(who: number, kind: StructureKind, gx: number, gz: number): Structure | null {
     const p = this.player(who);
-    if (p.inventory[kind] <= 0 || !this.canPlace(gx, gz)) return null;
-    p.inventory[kind]--;
+    const moving = p.carrying && p.carrying.kind === kind ? p.carrying : null;
+    if ((!moving && p.inventory[kind] <= 0) || !this.canPlace(gx, gz)) return null;
+    if (moving) p.carrying = null;
+    else p.inventory[kind]--;
     const def = STRUCTURES[kind];
+    const x = cellX(gx), z = cellZ(gz);
     const s: Structure = {
       id: this.nextId++,
       kind,
       gx,
       gz,
-      pos: new THREE.Vector3(cellX(gx), 0, cellZ(gz)),
-      hp: def.hp,
+      pos: new THREE.Vector3(x, 0, z),
+      hp: moving ? moving.hp : def.hp,
       maxHp: def.hp,
       cd: 0,
-      aim: 0,
+      yaw: facingAt(x, z),
+      aim: facingAt(x, z),
       pool: kind === "shield" ? SHIELD.pool : 0,
       lastHit: -100,
       alive: true,
@@ -340,6 +369,21 @@ export class World {
     this.occ[gz * GRID + gx] = this.structures.length - 1;
     this.flowDirty = true;
     return s;
+  }
+
+  /**
+   * Pick a placed defense up to move it (grabbed by the handle on its back).
+   * It keeps its damage — moving is not a free repair.
+   */
+  pickUp(who: number, id: number): boolean {
+    const p = this.player(who);
+    if (p.carrying || !p.alive) return false;
+    const s = this.structures.find((x) => x.id === id && x.alive);
+    if (!s) return false;
+    p.carrying = { kind: s.kind, hp: s.hp, maxHp: s.maxHp };
+    s.alive = false;
+    this.rebuildOcc();
+    return true;
   }
 
   /** pay every survivor their share: the team total grows with headcount */

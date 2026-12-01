@@ -47,6 +47,14 @@ wave 10. Kills pay 3–300 scrap; clearing a wave pays a bonus and gives
 | Q / X | A / B | Cycle build items / back to blaster |
 | 1–4 near the terminal | Point + trigger | Buy |
 | N | X | Start the next wave now |
+| H | Grip with the hand at its hip | Holster / draw (blaster right hip, baton left hip) |
+| E, behind it, at the yellow handle | Grip with a **free** hand on the handle | Pick a placed defense up and move it |
+
+Every defense faces away from the core and has a yellow grab handle on its
+back (core side), so you can only pick one up from behind — not from the
+side the robots are on. A moved defense keeps its damage (moving isn't a
+free repair) and you can't switch to anything else until it's set down.
+In VR you need a free hand to grab, which is what the holsters are for.
 
 ### Co-op (up to 4)
 

@@ -4,7 +4,7 @@ import {
   BATON, BLASTER, SHOP_ORDER, SPRINT_SPEED, STRUCTURES, StructureKind, WALK_SPEED, WAVES,
   CORE_HP, PLAYER_HP, BUILD_TIME,
 } from "./config";
-import { World, Phase, toCell, cellX, cellZ, hitSphere, Enemy, PlayerState, RESPAWN_POS, WorldEvent } from "./world";
+import { World, Phase, toCell, cellX, cellZ, hitSphere, Enemy, PlayerState, RESPAWN_POS, WorldEvent, Structure, handlePos, isBehind } from "./world";
 import type { NetSession } from "../../shared/net";
 import { MAX_PLAYERS } from "../../shared/net";
 import { RemoteAvatar } from "../../game/engine/avatar";
@@ -39,6 +39,10 @@ export interface TDHud {
   prompt: string | null;
   /** online status, e.g. "ROOM K7QX2 · 3 SURVIVORS · 1 DOWN" — null solo */
   net: string | null;
+  /** blaster / baton put away */
+  holstered: { right: boolean; left: boolean };
+  /** a placed defense picked up to be moved */
+  carrying: StructureKind | null;
 }
 
 export interface TDStats {
@@ -61,6 +65,10 @@ const RADIUS = 0.35;
 const UP = new THREE.Vector3(0, 1, 0);
 const SNAP = Math.PI / 6;
 const NET_HZ = 15;
+const FWD = new THREE.Vector3(0, 0, -1);
+/** how close a free hand must be to a handle / to its holster */
+const GRAB_REACH = 0.35;
+const HOLSTER_REACH = 0.26;
 
 export class DefenseEngine {
   state: TDState = "idle";
@@ -108,6 +116,19 @@ export class DefenseEngine {
   private batonTip = new THREE.Object3D();
   private muzzle = new THREE.Object3D();
   private laser: THREE.Mesh;
+  /** holsters: blaster on the right hip, baton on the left */
+  private holstered = { right: false, left: false };
+  private holsterR: THREE.Group;
+  private holsterL: THREE.Group;
+  private handR: THREE.Group;
+  private handL: THREE.Group;
+  /** aim point on the right controller when the blaster is holstered */
+  private pointer = new THREE.Object3D();
+  private bodyYaw = 0;
+  /** the defense whose handle you could grab right now */
+  private grabTarget: Structure | null = null;
+  /** a weapon-holding hand is at a handle (hint: holster to grab) */
+  private grabBlocked = false;
 
   // --- VR
   private dolly = new THREE.Group();
@@ -192,6 +213,14 @@ export class DefenseEngine {
       new THREE.MeshBasicMaterial({ color: 0x80e0ff, transparent: true, opacity: 0.7, fog: false }),
     );
     this.laser.visible = false;
+    this.scene.add(this.laser);
+    this.holsterR = buildHolster(0.26);
+    this.holsterL = buildHolster(0.5);
+    this.holsterR.visible = this.holsterL.visible = false;
+    this.scene.add(this.holsterR, this.holsterL);
+    this.handR = buildHand(1);
+    this.handL = buildHand(-1);
+    this.pointer.position.set(0, 0, -0.06);
     this.attachFlat();
 
     this.vr = new VRRig(this.renderer, this.scene, this.camera);
@@ -331,7 +360,7 @@ export class DefenseEngine {
       if (e.button === 0) {
         this.fireHeld = true;
         this.clickQueued = true;
-      } else if (e.button === 2) this.meleeFlat();
+      } else if (e.button === 2 && !this.holstered.left) this.meleeFlat();
     };
     const onUp = (e: MouseEvent) => {
       if (e.button === 0) this.fireHeld = false;
@@ -342,9 +371,15 @@ export class DefenseEngine {
       if (e.repeat) return;
       this.keys.add(e.code);
       if (e.code === "KeyQ") this.cycleMode();
-      if (e.code === "KeyF") this.meleeFlat();
+      if (e.code === "KeyF" && !this.holstered.left) this.meleeFlat();
       if (e.code === "KeyN" || e.code === "Enter") this.doShop({ t: "wave" });
       if (e.code === "KeyX" && this.mode !== "weapon") this.setMode("weapon");
+      if (e.code === "KeyH") {
+        const on = !(this.holstered.right && this.holstered.left);
+        this.setHolster("right", on);
+        this.setHolster("left", on);
+      }
+      if (e.code === "KeyE" && this.grabTarget) this.pickUp(this.grabTarget);
       const n = ["Digit1", "Digit2", "Digit3", "Digit4"].indexOf(e.code);
       if (n >= 0 && this.nearShop) this.doShop({ t: "buy", kind: SHOP_ORDER[n] });
     };
@@ -405,23 +440,82 @@ export class DefenseEngine {
     this.blaster.rotation.set(0.02, 0.04, 0);
     this.baton.position.set(-0.34, -0.36, -0.36);
     this.baton.rotation.set(0.2, 0.3, 0.3);
-    this.laser.removeFromParent();
+    // flat mode: a holstered tool simply leaves the view
+    this.blaster.visible = !this.holstered.right;
+    this.baton.visible = !this.holstered.left;
+    this.handR.removeFromParent();
+    this.handL.removeFromParent();
+    this.holsterR.visible = this.holsterL.visible = false;
+    this.laser.visible = false;
   }
 
+  /** VR: each tool in its hand, or in its hip holster with a bare hand showing */
   private mountVR() {
     if (!this.inVR) return;
     const right = this.vr.grip("right"), left = this.vr.grip("left");
-    (right ?? this.camera).add(this.blaster);
-    this.blaster.position.set(0, right ? -0.01 : -0.25, right ? 0.02 : -0.4);
+    this.blaster.visible = this.baton.visible = true;
     this.blaster.scale.setScalar(1);
-    this.blaster.rotation.set(0, 0, 0);
-    (left ?? this.camera).add(this.baton);
-    this.baton.position.set(0, left ? 0 : -0.3, left ? 0.05 : -0.4);
-    this.baton.rotation.set(0, 0, 0);
-    this.blaster.add(this.laser);
-    this.laser.position.copy(this.muzzle.position);
-    this.vr.attachLeft(null); // our own tools, no generic hand
+    if (this.holstered.right) {
+      this.holsterR.add(this.blaster);
+      this.blaster.position.set(0, 0.0, 0.02);
+      this.blaster.rotation.set(0, 0, 0);
+    } else {
+      (right ?? this.camera).add(this.blaster);
+      this.blaster.position.set(0, right ? -0.01 : -0.25, right ? 0.02 : -0.4);
+      this.blaster.rotation.set(0, 0, 0);
+    }
+    if (this.holstered.left) {
+      this.holsterL.add(this.baton);
+      this.baton.position.set(0, 0, 0.0);
+      this.baton.rotation.set(0, 0, 0);
+    } else {
+      (left ?? this.camera).add(this.baton);
+      this.baton.position.set(0, left ? 0 : -0.3, left ? 0.05 : -0.4);
+      this.baton.rotation.set(0, 0, 0);
+    }
+    if (right) {
+      right.add(this.pointer);
+      if (this.holstered.right) right.add(this.handR);
+      else this.handR.removeFromParent();
+    }
+    if (left) {
+      if (this.holstered.left) left.add(this.handL);
+      else this.handL.removeFromParent();
+    }
+    this.holsterR.visible = this.holsterL.visible = true;
+    this.vr.attachLeft(null); // our own hands
     this.vr.hud.setWristAnchor(left);
+  }
+
+  /** put a tool away / take it out (VR: at the hip; flat: H) */
+  private setHolster(side: "right" | "left", on: boolean) {
+    if (this.holstered[side] === on) return;
+    this.holstered[side] = on;
+    if (side === "left") this.tipHasPrev = false;
+    if (on && side === "right") this.fireHeld = false;
+    if (this.inVR) {
+      this.mountVR();
+      this.vr.pulse(side, 0.5, 45);
+    } else this.attachFlat();
+    this.audio.play(on ? "place" : "whoosh", undefined, 0.35);
+    this.pushHud();
+  }
+
+  /** hips follow the head's yaw lazily (turning your head doesn't swing the holsters) */
+  private placeHolsters(dt: number) {
+    const head = this.camera.getWorldPosition(this.vB);
+    let d = this.yaw - this.bodyYaw;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    if (Math.abs(d) > 0.6) this.bodyYaw += d * Math.min(1, dt * 3);
+    const y = Math.max(0.55, head.y * 0.56);
+    const rx = Math.cos(this.bodyYaw), rz = -Math.sin(this.bodyYaw);
+    const fx = -Math.sin(this.bodyYaw), fz = -Math.cos(this.bodyYaw);
+    for (const [h, side] of [[this.holsterR, 1], [this.holsterL, -1]] as const) {
+      h.position.set(head.x + rx * 0.21 * side + fx * 0.04, y, head.z + rz * 0.21 * side + fz * 0.04);
+      // hang muzzle-down, tilted a little forward, like a real holster
+      h.rotation.set(-Math.PI / 2 + 0.25, this.bodyYaw, 0, "YXZ");
+    }
   }
 
   private onVRStart() {
@@ -438,7 +532,8 @@ export class DefenseEngine {
     this.structures.setShadows(false);
     this.renderer.toneMappingExposure = 1.1;
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
-    this.toast("LEFT STICK MOVE · TRIGGER FIRE · SWING LEFT HAND TO HIT · A BUILD · X START WAVE", 6);
+    this.bodyYaw = this.yaw;
+    this.toast("TRIGGER FIRE · SWING LEFT HAND · GRIP AT HIP = HOLSTER · GRIP ON A HANDLE = MOVE IT", 7);
   }
 
   private onVREnd() {
@@ -598,7 +693,9 @@ export class DefenseEngine {
     if (hands.left.aDown) this.doShop({ t: "wave" }); // X
     if (hands.left.triggerDown && this.mode === "weapon") this.clickQueued = true; // left trigger also clicks the shop
 
-    this.updateSwing(dt);
+    this.placeHolsters(dt);
+    this.updateGrab(hands.right.gripDown, hands.left.gripDown);
+    if (!this.holstered.left) this.updateSwing(dt);
     this.renderer.toneMappingExposure = 1.1 * (p.alive ? 1 - this.hurtFlash * 0.35 : 0.25);
   }
   private snapArmed = true;
@@ -651,13 +748,18 @@ export class DefenseEngine {
     // where am I aiming? (flat: screen center; VR: the blaster barrel)
     const origin = this.vA, dir = this.vDir;
     if (this.inVR) {
-      this.muzzle.getWorldPosition(origin);
-      this.blaster.getWorldQuaternion(this.qA);
+      const aimNode = this.holstered.right ? this.pointer : this.muzzle;
+      aimNode.getWorldPosition(origin);
+      aimNode.getWorldQuaternion(this.qA);
       dir.set(0, 0, -1).applyQuaternion(this.qA);
     } else {
       this.camera.getWorldPosition(origin);
       this.camera.getWorldDirection(dir);
     }
+
+    // a defense being moved stays "in hand" until it's set down again
+    if (p.carrying && this.mode !== p.carrying.kind) this.mode = p.carrying.kind;
+    if (!this.inVR) this.updateGrabFlat(origin, dir);
 
     // 1) shop panel under the aim takes the click
     const nearShop = this.nearShop;
@@ -691,6 +793,8 @@ export class DefenseEngine {
       this.laser.visible = showLaser;
       if (showLaser) {
         const len = hover ? this.shop.hoverDist : cell ? this.vB.distanceTo(origin) : 6;
+        this.laser.position.copy(origin);
+        this.laser.quaternion.setFromUnitVectors(FWD, dir);
         this.laser.scale.set(1, 1, Math.max(0.05, len));
       }
     }
@@ -703,15 +807,22 @@ export class DefenseEngine {
     }
 
     // 3) shooting
-    if (this.mode === "weapon" && this.fireHeld && !hover && p.alive && this.fireCd <= 0 && this.overheatT <= 0) {
+    if (this.mode === "weapon" && this.fireHeld && !this.holstered.right && !hover && p.alive && this.fireCd <= 0 && this.overheatT <= 0) {
       this.fireCd = 1 / BLASTER.rate;
       this.shoot(origin, dir);
     }
 
+    const grabName = this.grabTarget ? STRUCTURES[this.grabTarget.kind].name : "";
     this.prompt = !p.alive
       ? null
       : hover
         ? null
+        : p.carrying
+          ? `${this.inVR ? "[TRIGGER]" : "[CLICK]"} SET DOWN THE ${STRUCTURES[p.carrying.kind].name}`
+        : this.grabTarget
+          ? this.inVR ? `[GRIP] MOVE ${grabName}` : `[E] MOVE ${grabName}`
+        : this.grabBlocked
+          ? "HOLSTER IT (GRIP AT YOUR HIP) TO FREE THAT HAND"
         : this.mode !== "weapon"
           ? `${this.inVR ? "[TRIGGER]" : "[CLICK]"} PLACE ${STRUCTURES[this.mode].name} ×${this.me.inventory[this.mode]} · ${this.inVR ? "[B]" : "[X]"} CANCEL`
           : nearShop
@@ -769,6 +880,81 @@ export class DefenseEngine {
     this.audio.play(any ? "melee" : "whoosh", undefined, 0.8);
   }
 
+  /* ------------------------------ grabbing ------------------------------ */
+
+  /**
+   * VR: grip with a hand at its hip holster puts the tool away / takes it
+   * out; grip with a FREE hand on a defense's handle picks the defense up.
+   */
+  private updateGrab(rightDown: boolean, leftDown: boolean) {
+    this.grabTarget = null;
+    this.grabBlocked = false;
+    const p = this.me;
+    if (!p.alive) return;
+    for (const side of ["right", "left"] as const) {
+      const grip = this.vr.grip(side);
+      if (!grip) continue;
+      const hand = grip.getWorldPosition(new THREE.Vector3());
+      const holster = side === "right" ? this.holsterR : this.holsterL;
+      const nearHolster = hand.distanceTo(holster.getWorldPosition(this.vA)) < HOLSTER_REACH;
+      const free = this.holstered[side];
+      let target: Structure | null = null;
+      let best = GRAB_REACH;
+      for (const st of this.world.structures) {
+        if (!st.alive) continue;
+        const d = handlePos(st, this.vA).distanceTo(hand);
+        if (d < best) {
+          best = d;
+          target = st;
+        }
+      }
+      if (target && !free) this.grabBlocked = true;
+      const canGrab = target !== null && free && !p.carrying;
+      if (canGrab && !this.grabTarget) this.grabTarget = target;
+      const down = side === "right" ? rightDown : leftDown;
+      if (!down) continue;
+      if (nearHolster) this.setHolster(side, !this.holstered[side]);
+      else if (canGrab) this.pickUp(target!);
+    }
+  }
+
+  /** desktop: look at a defense's handle from behind it, within reach */
+  private updateGrabFlat(eye: THREE.Vector3, dir: THREE.Vector3) {
+    this.grabTarget = null;
+    this.grabBlocked = false;
+    const p = this.me;
+    if (!p.alive || p.carrying) return;
+    let bestDot = 0.9;
+    for (const st of this.world.structures) {
+      if (!st.alive || !isBehind(st, p.pos.x, p.pos.z)) continue;
+      const h = handlePos(st, this.vB);
+      const d = h.distanceTo(eye);
+      if (d > 2.7) continue;
+      const dot = h.sub(eye).divideScalar(d).dot(dir);
+      if (dot > bestDot) {
+        bestDot = dot;
+        this.grabTarget = st;
+      }
+    }
+  }
+
+  private pickUp(st: Structure) {
+    if (this.me.carrying) {
+      this.toast("YOU'RE ALREADY CARRYING SOMETHING");
+      return;
+    }
+    if (this.isGuest) this.net!.send({ t: "pickup", id: st.id });
+    else if (this.world.pickUp(this.myId, st.id)) this.picked(st.kind);
+  }
+
+  private picked(kind: StructureKind) {
+    this.audio.play("whoosh", undefined, 0.7);
+    if (this.inVR) this.vr.pulse("both", 0.4, 60);
+    this.mode = kind;
+    this.toast(`MOVING THE ${STRUCTURES[kind].name} — SET IT DOWN ANYWHERE`, 2.5);
+    this.pushHud();
+  }
+
   /* ------------------------------ building ------------------------------ */
 
   private get nearShop() {
@@ -810,14 +996,16 @@ export class DefenseEngine {
   private placeAt(gx: number, gz: number, ok: boolean) {
     const kind = this.mode;
     if (kind === "weapon") return;
-    if (!ok || this.me.inventory[kind] <= 0) {
+    const moving = this.me.carrying?.kind === kind;
+    if (!ok || (!moving && this.me.inventory[kind] <= 0)) {
       this.audio.play("deny");
       return;
     }
     if (this.isGuest) {
       // optimistic: show it now, the host's snapshot makes it real (or not)
       this.net!.send({ t: "place", kind, gx, gz });
-      this.me.inventory[kind]--;
+      if (moving) this.me.carrying = null;
+      else this.me.inventory[kind]--;
       this.placed(kind, new THREE.Vector3(cellX(gx), 0, cellZ(gz)));
       return;
     }
@@ -843,12 +1031,20 @@ export class DefenseEngine {
   }
 
   private setMode(m: Mode) {
+    if (this.me.carrying && m !== this.me.carrying.kind) {
+      this.toast(`SET THE ${STRUCTURES[this.me.carrying.kind].name} DOWN FIRST`, 1.8);
+      return;
+    }
     this.mode = m;
     this.pushHud();
   }
 
   /** weapon → each owned defense → weapon */
   private cycleMode(fromEmpty = false) {
+    if (this.me.carrying) {
+      this.setMode("weapon"); // explains why not
+      return;
+    }
     const owned = SHOP_ORDER.filter((k) => this.me.inventory[k] > 0);
     if (owned.length === 0) {
       this.setMode("weapon");
@@ -966,8 +1162,12 @@ export class DefenseEngine {
             this.me.scrap -= STRUCTURES[m.kind].cost;
           }
           this.bought(m.kind, m.ok);
-        }
-        else if (!m.ok) {
+        } else if (m.what === "pickup") {
+          if (m.ok) {
+            this.me.carrying = { kind: m.kind, hp: 0, maxHp: 0 }; // snapshot fills in the rest
+            this.picked(m.kind);
+          } else this.toast("SOMEONE GOT THERE FIRST");
+        } else if (!m.ok) {
           this.audio.play("deny");
           this.toast("COULDN'T BUILD THERE");
         }
@@ -998,6 +1198,11 @@ export class DefenseEngine {
       case "wave":
         if (w.phase === "ready" || w.phase === "build") w.startWaves();
         break;
+      case "pickup": {
+        const st = w.structures.find((x) => x.id === m.id && x.alive);
+        if (st) this.net!.sendTo(from, { t: "res", what: "pickup", kind: st.kind, ok: w.pickUp(from, m.id) });
+        break;
+      }
       case "dmg": {
         const e = w.enemyById(m.id);
         if (e?.alive) {
@@ -1132,6 +1337,7 @@ export class DefenseEngine {
     const camPos = this.camera.getWorldPosition(this.vB);
     this.robots.update(w.enemies, this.elapsed);
     this.updateAvatars(dt);
+    this.structures.highlight(this.state === "playing" ? this.grabTarget?.id ?? null : null, this.elapsed);
     this.structures.sync(w.structures, dt, camPos, this.elapsed);
     this.fx.update(dt);
 
@@ -1175,6 +1381,8 @@ export class DefenseEngine {
       mode: this.mode,
       inventory: { ...this.me.inventory },
       net: this.netStatus(),
+      holstered: { ...this.holstered },
+      carrying: p.carrying?.kind ?? null,
       nearShop: this.nearShop,
       enemiesLeft: w.aliveEnemies,
       boss: titan ? titan.hp / titan.maxHp : null,
@@ -1188,7 +1396,14 @@ export class DefenseEngine {
           { text: `WAVE ${Math.max(1, w.wave)}/${WAVES.length} · ${phase}`, bold: true },
           { text: `SCRAP ${Math.floor(p.scrap)}`, color: "#f0d070" },
           { text: `CORE ${Math.round(hud.core * 100)}% · HP ${Math.round(hud.hp * 100)}%`, color: hud.hp < 0.35 ? "#ff8080" : undefined },
-          { text: this.mode === "weapon" ? `BLASTER${hud.overheated ? " — OVERHEAT" : ""}` : `BUILD ${STRUCTURES[this.mode].name} ×${this.me.inventory[this.mode]}`, color: "#a0e0ff" },
+          {
+            text: p.carrying
+              ? `MOVING ${STRUCTURES[p.carrying.kind].name}`
+              : this.mode === "weapon"
+                ? this.holstered.right ? "BLASTER HOLSTERED" : `BLASTER${hud.overheated ? " — OVERHEAT" : ""}`
+                : `BUILD ${STRUCTURES[this.mode].name} ×${this.me.inventory[this.mode]}`,
+            color: "#a0e0ff",
+          },
           ...(hud.boss !== null ? [{ text: `TITAN ${Math.round(hud.boss * 100)}%`, color: "#ff6060" }] : []),
         ],
         bar: hud.core,
@@ -1281,3 +1496,38 @@ function wrap(text: string, width: number): string[] {
 
 const r1 = (v: number) => Math.round(v * 10) / 10;
 const r2 = (v: number) => Math.round(v * 100) / 100;
+
+/** a dark holster that hangs at the hip; `len` = how long the tool is */
+function buildHolster(len: number) {
+  const g = new THREE.Group();
+  const leather = new THREE.MeshStandardMaterial({ color: 0x2a2018, roughness: 0.85 });
+  const sheath = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.07, len), leather);
+  sheath.position.z = -len / 2 + 0.03; // the tool slides in along -z
+  const strap = new THREE.Mesh(
+    new THREE.BoxGeometry(0.09, 0.02, 0.04),
+    new THREE.MeshStandardMaterial({ color: 0xc9a227, roughness: 0.6 }),
+  );
+  strap.position.set(0, 0.04, -0.02);
+  g.add(sheath, strap);
+  return g;
+}
+
+/** a plain gloved hand for a controller with nothing in it (side: 1 right, -1 left) */
+function buildHand(side: 1 | -1) {
+  const g = new THREE.Group();
+  const glove = new THREE.MeshStandardMaterial({ color: 0x3a3e44, roughness: 0.8 });
+  const palm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.028, 0.095), glove);
+  palm.position.z = 0.01;
+  g.add(palm);
+  for (let i = 0; i < 4; i++) {
+    const f = new THREE.Mesh(new THREE.CapsuleGeometry(0.009, 0.05, 4, 8), glove);
+    f.rotation.x = Math.PI / 2 + 0.45;
+    f.position.set((-0.028 + i * 0.019) * side, -0.012, -0.055);
+    g.add(f);
+  }
+  const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.011, 0.04, 4, 8), glove);
+  thumb.position.set(-0.046 * side, -0.004, -0.005);
+  thumb.rotation.set(Math.PI / 2, 0, 0.7 * side);
+  g.add(thumb);
+  return g;
+}

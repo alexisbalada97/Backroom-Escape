@@ -206,6 +206,8 @@ export default function DefenseShell() {
                   <span>SWING LEFT HAND — SHOCK BATON</span>
                   <span>A — BUILD MODE · B — CANCEL</span>
                   <span>X — START NEXT WAVE</span>
+                  <span>GRIP AT YOUR HIP — HOLSTER / DRAW</span>
+                  <span>FREE HAND + GRIP ON A HANDLE — MOVE IT</span>
                 </>
               ) : (
                 <>
@@ -215,6 +217,8 @@ export default function DefenseShell() {
                   <span>Q — CYCLE BUILD ITEMS · X — CANCEL</span>
                   <span>CLICK TERMINAL / 1-4 — BUY</span>
                   <span>N — START NEXT WAVE · ESC — PAUSE</span>
+                  <span>H — HOLSTER / DRAW</span>
+                  <span>E AT A YELLOW HANDLE (FROM BEHIND) — MOVE IT</span>
                 </>
               )}
             </div>
@@ -386,7 +390,11 @@ function Hud({ hud }: { hud: TDHud }) {
 
       <div className="absolute bottom-5 right-5 text-right text-[11px]">
         <div className="text-sm text-cyan-100">
-          {hud.mode === "weapon" ? "BLASTER" : `BUILD: ${STRUCTURES[hud.mode].name}`}
+          {hud.carrying
+            ? `MOVING: ${STRUCTURES[hud.carrying].name}`
+            : hud.mode === "weapon"
+              ? hud.holstered.right ? "BLASTER HOLSTERED — [H]" : "BLASTER"
+              : `BUILD: ${STRUCTURES[hud.mode].name}`}
         </div>
         <div className="mt-1 text-cyan-100/55">
           {owned.length ? owned.map((k) => `${STRUCTURES[k].name} ×${hud.inventory[k]}`).join(" · ") : "NOTHING IN THE BAG"} · [Q] CYCLE
