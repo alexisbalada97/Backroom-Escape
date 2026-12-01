@@ -21,6 +21,8 @@ export class ProjectileRenderer {
   private one = new THREE.Vector3(1, 1, 1);
   private zero = new THREE.Matrix4().makeScale(0, 0, 0);
   private trailT = 0;
+  /** seconds between trail puffs — doubled in VR to save fill rate */
+  trailEvery = 0.03;
 
   constructor(scene: THREE.Scene, private fx: Effects) {
     this.bolts = new THREE.InstancedMesh(
@@ -54,7 +56,7 @@ export class ProjectileRenderer {
   update(projectiles: Projectile[], pods: Pod[], dt: number, time: number) {
     this.trailT -= dt;
     const trail = this.trailT <= 0;
-    if (trail) this.trailT = 0.03;
+    if (trail) this.trailT = this.trailEvery;
     let nb = 0, nn = 0;
     for (const p of projectiles) {
       if (!p.alive) continue;

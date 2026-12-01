@@ -618,6 +618,7 @@ export class DefenseEngine {
     this.arena.sun.castShadow = false;
     this.flash.visible = false;
     this.halos.visible = true;
+    this.projectiles.trailEvery = 0.06;
     this.robots.setShadows(false);
     this.structures.setShadows(false);
     this.renderer.toneMappingExposure = 1.1;
@@ -636,6 +637,7 @@ export class DefenseEngine {
     this.arena.sun.castShadow = true;
     this.flash.visible = true;
     this.halos.visible = false;
+    this.projectiles.trailEvery = 0.03;
     this.robots.setShadows(true);
     this.structures.setShadows(true);
     this.renderer.toneMappingExposure = 1.1;
