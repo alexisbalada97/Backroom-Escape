@@ -19,6 +19,7 @@ import { ShopPanel, ShopAction } from "./shop";
 import { buildSky, buildBeams, Embers, PostFX, bakeEnvironment, buildHalos } from "./atmosphere";
 import { ProjectileRenderer } from "./projectiles";
 import { GRENADE, SCATTER, OVERCHARGE, REPAIR } from "./config";
+import { Settings, loadSettings, saveSettings, SettingsPanel, SettingsAction, applyAction, tutorialDone, markTutorialDone } from "./settings";
 
 export type TDState = "idle" | "playing" | "paused" | "won" | "lost";
 export type Mode = "weapon" | StructureKind;
@@ -136,6 +137,20 @@ export class DefenseEngine {
   private turnArmed = true;
   /** bolts that already whizzed past your head (play once each) */
   private whizzed = new Set<number>();
+  // --- comfort / fit (VR)
+  private settings: Settings = loadSettings();
+  private settingsPanel: SettingsPanel;
+  private settingsHover: SettingsAction | null = null;
+  // --- first-run tutorial (VR)
+  private tutStep = tutorialDone() ? -1 : 0;
+  private tutT = 0;
+  private tutShow = 0;
+  // --- automatic quality (VR): steps down when frames run long
+  private quality = 0;
+  private frameAcc = 0;
+  private frameN = 0;
+  /** seconds into the VR session we check whether you're sitting down */
+  private seatedCheck = -1;
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -279,6 +294,7 @@ export class DefenseEngine {
     this.fx = new Effects(this.scene);
     this.projectiles = new ProjectileRenderer(this.scene, this.fx);
     this.shop = new ShopPanel(this.arena.shopPanelAnchor);
+    this.settingsPanel = new SettingsPanel(this.arena.shopPanelAnchor.parent!);
 
     // view models
     const bl = buildBlaster();
@@ -393,6 +409,19 @@ export class DefenseEngine {
   private toast(msg: string, secs = 3.2) {
     this.cb.onToast(msg);
     if (this.inVR) this.vr.hud.show(wrap(msg, 34), secs);
+  }
+
+  /** hands, mapped for left-handed players (blaster hand = "right") */
+  private grip(side: "left" | "right") {
+    return this.vr.grip(this.settings.leftHanded ? (side === "left" ? "right" : "left") : side);
+  }
+  private pulse(side: "left" | "right" | "both", intensity: number, ms: number) {
+    const s = side === "both" || !this.settings.leftHanded ? side : side === "left" ? "right" : "left";
+    this.vr.pulse(s, intensity, ms);
+  }
+  private pollHands() {
+    const h = this.vr.pollHands();
+    return this.settings.leftHanded ? { left: h.right, right: h.left } : h;
   }
 
   private get myId() {
@@ -540,7 +569,7 @@ export class DefenseEngine {
   /** VR: each tool in its hand, or in its hip holster with a bare hand showing */
   private mountVR() {
     if (!this.inVR) return;
-    const right = this.vr.grip("right"), left = this.vr.grip("left");
+    const right = this.grip("right"), left = this.grip("left");
     this.blaster.visible = this.baton.visible = true;
     this.blaster.scale.setScalar(1);
     if (this.holstered.right) {
@@ -583,7 +612,7 @@ export class DefenseEngine {
     if (on && side === "right") this.fireHeld = false;
     if (this.inVR) {
       this.mountVR();
-      this.vr.pulse(side, 0.5, 45);
+      this.pulse(side, 0.5, 45);
     } else this.attachFlat();
     this.audio.play(on ? "place" : "whoosh", undefined, 0.35);
     this.pushHud();
@@ -596,10 +625,11 @@ export class DefenseEngine {
     while (d > Math.PI) d -= Math.PI * 2;
     while (d < -Math.PI) d += Math.PI * 2;
     if (Math.abs(d) > 0.6) this.bodyYaw += d * Math.min(1, dt * 3);
-    const y = Math.max(0.55, head.y * 0.56);
+    const y = Math.max(0.5, head.y * this.settings.holsterHeight);
     const rx = Math.cos(this.bodyYaw), rz = -Math.sin(this.bodyYaw);
     const fx = -Math.sin(this.bodyYaw), fz = -Math.cos(this.bodyYaw);
-    for (const [h, side] of [[this.holsterR, 1], [this.holsterL, -1]] as const) {
+    const flip = this.settings.leftHanded ? -1 : 1;
+    for (const [h, side] of [[this.holsterR, flip], [this.holsterL, -flip]] as const) {
       h.position.set(head.x + rx * 0.21 * side + fx * 0.04, y, head.z + rz * 0.21 * side + fz * 0.04);
       // hang muzzle-down, tilted a little forward, like a real holster
       h.rotation.set(-Math.PI / 2 + 0.25, this.bodyYaw, 0, "YXZ");
@@ -624,6 +654,7 @@ export class DefenseEngine {
     this.renderer.toneMappingExposure = 1.1;
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.bodyYaw = this.yaw;
+    this.seatedCheck = 3;
     this.toast("TRIGGER FIRE · SWING LEFT HAND · Y = GRENADE · GRIP AT HIP = HOLSTER · GRIP ON A HANDLE = MOVE IT · DUCK THE GREEN BOLTS", 8);
   }
 
@@ -661,6 +692,9 @@ export class DefenseEngine {
       this.updateWeapons(dt);
     }
     this.attractCamera();
+    this.updateTutorial(dt);
+    this.updateQuality(dt);
+    this.checkSeated(dt);
     // robots ignore me while I'm still in the menu / after the run
     this.me.present = this.state === "playing" || this.state === "paused";
 
@@ -778,7 +812,7 @@ export class DefenseEngine {
 
   private updateVR(dt: number) {
     const p = this.me;
-    const hands = this.vr.pollHands();
+    const hands = this.pollHands();
     const cl = this.camera.position;
     let sY = Math.sin(this.vrYaw), cY = Math.cos(this.vrYaw);
     let offX = cl.x * cY + cl.z * sY;
@@ -790,7 +824,9 @@ export class DefenseEngine {
     }
     // snap turn (applied after following the head, so it pivots about it)
     const rx = hands.right.stickX;
-    if (this.snapArmed && Math.abs(rx) > 0.7) {
+    if (this.settings.smoothTurn) {
+      if (Math.abs(rx) > 0.2) this.vrYaw -= Math.sign(rx) * (Math.abs(rx) - 0.2) * 2.6 * dt;
+    } else if (this.snapArmed && Math.abs(rx) > 0.7) {
       this.vrYaw += rx > 0 ? -SNAP : SNAP;
       this.snapArmed = false;
     } else if (Math.abs(rx) < 0.3) this.snapArmed = true;
@@ -809,7 +845,7 @@ export class DefenseEngine {
     cY = Math.cos(this.vrYaw);
     offX = cl.x * cY + cl.z * sY;
     offZ = -cl.x * sY + cl.z * cY;
-    this.dolly.position.set(p.pos.x - offX, 0, p.pos.z - offZ);
+    this.dolly.position.set(p.pos.x - offX, this.settings.seated ? 0.45 : 0, p.pos.z - offZ);
     this.dolly.rotation.set(0, this.vrYaw, 0);
     this.dolly.updateMatrixWorld(true);
 
@@ -824,7 +860,7 @@ export class DefenseEngine {
     if (this.mode !== "weapon" && this.turnArmed && Math.abs(ry) > 0.7) {
       this.placeTurn += ry < 0 ? Math.PI / 4 : -Math.PI / 4;
       this.turnArmed = false;
-      this.vr.pulse("right", 0.25, 25);
+      this.pulse("right", 0.25, 25);
     } else if (Math.abs(ry) < 0.3) this.turnArmed = true;
     if (hands.left.aDown) this.doShop({ t: "wave" }); // X
     // Y: arm a grenade in the left hand (puts the baton away)
@@ -832,18 +868,18 @@ export class DefenseEngine {
       if (this.me.grenades > 0) {
         this.grenadeArmed = true;
         this.setHolster("left", true);
-        const lg = this.vr.grip("left");
+        const lg = this.grip("left");
         if (lg) {
           lg.add(this.grenadeMesh);
           this.grenadeMesh.position.set(0, -0.02, -0.06);
         }
         this.grenadeMesh.visible = true;
-        this.vr.pulse("left", 0.4, 40);
+        this.pulse("left", 0.4, 40);
       } else this.toast("NO GRENADES — BUY A PACK AT THE TERMINAL", 2);
     }
     if (this.grenadeArmed) {
       // track the hand so the throw carries your real arm speed
-      const lg = this.vr.grip("left");
+      const lg = this.grip("left");
       if (lg) {
         this.handHist.push({ p: lg.getWorldPosition(new THREE.Vector3()), t: this.elapsed });
         // keep ~150 ms of hand motion: the release swing, not the wind-up
@@ -857,7 +893,7 @@ export class DefenseEngine {
     this.placeHolsters(dt);
     this.updateGrab(hands.right.gripDown, hands.left.gripDown);
     // left hand free (baton holstered, no grenade) + grip held = energy shield
-    const lg = this.vr.grip("left");
+    const lg = this.grip("left");
     const raise = !!lg && p.alive && this.holstered.left && !this.grenadeArmed && hands.left.grip && !this.grabTarget;
     if (raise && lg) {
       if (this.handShield.parent !== lg) {
@@ -894,11 +930,11 @@ export class DefenseEngine {
       if (v.lengthSq() > vel.lengthSq()) vel.copy(v);
     }
     void dt;
-    vel.multiplyScalar(1.35); // a little help — nobody throws hard in a living room
+    vel.multiplyScalar(this.settings.throwPower); // a little help — nobody throws hard in a living room
     if (vel.length() > 28) vel.setLength(28);
     this.handHist = [];
     this.launchGrenade(from, vel);
-    this.vr.pulse("left", 0.6, 50);
+    this.pulse("left", 0.6, 50);
   }
 
   private launchGrenade(from: THREE.Vector3, vel: THREE.Vector3) {
@@ -934,7 +970,7 @@ export class DefenseEngine {
       this.hitEnemy(e, BATON.damage * Math.min(1.5, speed / 4), knock);
       this.fx.burst(tip, 10, 0x80c0ff, 4, 0.3);
       this.audio.play("melee", tip);
-      this.vr.pulse("left", 0.9, 70);
+      this.pulse("left", 0.9, 70);
     }
   }
 
@@ -984,6 +1020,10 @@ export class DefenseEngine {
       wave: this.world.wave,
     });
 
+    // 1b) the comfort & fit screen on the terminal's flank
+    this.settingsHover = nearShop && p.alive && !hover ? this.settingsPanel.hover(origin, dir) : null;
+    this.settingsPanel.draw(this.settings, this.settingsHover);
+
     // 2) build placement
     let ghostKind: StructureKind | null = null;
     let cell: { gx: number; gz: number } | null = null;
@@ -1000,10 +1040,10 @@ export class DefenseEngine {
 
     // VR laser pointer when there is something to point at
     if (this.inVR) {
-      const showLaser = !!hover || this.mode !== "weapon";
+      const showLaser = !!hover || !!this.settingsHover || this.mode !== "weapon";
       this.laser.visible = showLaser;
       if (showLaser) {
-        const len = hover ? this.shop.hoverDist : cell ? this.vB.distanceTo(origin) : 6;
+        const len = hover ? this.shop.hoverDist : this.settingsHover ? this.settingsPanel.hoverDist : cell ? this.vB.distanceTo(origin) : 6;
         this.laser.position.copy(origin);
         this.laser.quaternion.setFromUnitVectors(FWD, dir);
         this.laser.scale.set(1, 1, Math.max(0.05, len));
@@ -1014,6 +1054,7 @@ export class DefenseEngine {
     if (this.clickQueued) {
       this.clickQueued = false;
       if (hover) this.doShop(hover);
+      else if (this.settingsHover) this.changeSetting(this.settingsHover);
       else if (this.mode !== "weapon" && cell) this.placeAt(cell.gx, cell.gz, ok);
     }
 
@@ -1036,7 +1077,7 @@ export class DefenseEngine {
         const at = new THREE.Vector3(st.pos.x, 0.8, st.pos.z);
         this.fx.beam(origin, at, 0x60ff90, 0.04, 0.06);
         if (Math.random() < 0.5) this.fx.burst(at, 2, 0x80ffb0, 1.5, 0.3);
-        if (this.inVR && Math.random() < 0.3) this.vr.pulse("right", 0.15, 20);
+        if (this.inVR && Math.random() < 0.3) this.pulse("right", 0.15, 20);
         if (this.isGuest) {
           this.repairSend += dt;
           if (this.repairSend > 0.1) {
@@ -1048,7 +1089,7 @@ export class DefenseEngine {
     }
 
     // 3) shooting
-    if (this.mode === "weapon" && this.fireHeld && !this.holstered.right && !hover && p.alive && this.fireCd <= 0 && this.overheatT <= 0) {
+    if (this.mode === "weapon" && this.fireHeld && !this.holstered.right && !hover && !this.settingsHover && p.alive && this.fireCd <= 0 && this.overheatT <= 0) {
       const rate = this.scatter ? SCATTER.rate : BLASTER.rate;
       this.fireCd = 1 / (this.overcharge > 0 ? rate * OVERCHARGE.rateMult : rate);
       this.shoot(origin, dir);
@@ -1080,7 +1121,7 @@ export class DefenseEngine {
   private toggleScatter() {
     this.scatter = !this.scatter;
     this.audio.play("place", undefined, 0.4);
-    if (this.inVR) this.vr.pulse("right", 0.4, 40);
+    if (this.inVR) this.pulse("right", 0.4, 40);
     this.toast(this.scatter ? "SCATTER MODE — CLOSE RANGE SPREAD" : "BOLT MODE", 1.4);
     this.pushHud();
   }
@@ -1107,7 +1148,7 @@ export class DefenseEngine {
       this.audio.play("explode", undefined, 0.35);
       if (any) this.audio.play("hit", undefined, 0.8);
       this.addHeat(SCATTER.heat);
-      if (this.inVR) this.vr.pulse("right", 0.7, 60);
+      if (this.inVR) this.pulse("right", 0.7, 60);
       return;
     }
     const hit = this.world.raycastEnemy(origin, dir, BLASTER.range);
@@ -1132,7 +1173,7 @@ export class DefenseEngine {
       this.audio.play("hit", end, 0.7);
     }
     this.addHeat(BLASTER.heatPerShot);
-    if (this.inVR) this.vr.pulse("right", 0.25, 25);
+    if (this.inVR) this.pulse("right", 0.25, 25);
     else this.blaster.position.z = -0.36; // recoil kick
   }
 
@@ -1167,6 +1208,101 @@ export class DefenseEngine {
     this.audio.play(any ? "melee" : "whoosh", undefined, 0.8);
   }
 
+  /* --------------------------- comfort settings --------------------------- */
+
+  private changeSetting(a: SettingsAction) {
+    if (a.t === "tutorial") {
+      this.tutStep = 0;
+      this.tutT = 0;
+      this.audio.play("buy", undefined, 0.5);
+      return;
+    }
+    const before = this.settings.leftHanded;
+    this.settings = applyAction(this.settings, a);
+    saveSettings(this.settings);
+    this.audio.play("place", undefined, 0.4);
+    if (this.settings.leftHanded !== before && this.inVR) {
+      this.handR.removeFromParent();
+      this.handL.removeFromParent();
+      this.pointer.removeFromParent();
+      this.mountVR();
+      this.toast(this.settings.leftHanded ? "LEFT-HANDED: BLASTER IN YOUR LEFT HAND" : "RIGHT-HANDED", 2);
+    }
+  }
+
+  /** first run in the headset: one hint at a time, each cleared by doing it */
+  private updateTutorial(dt: number) {
+    if (this.tutStep < 0 || !this.inVR || this.state !== "playing") return;
+    const w = this.world, p = this.me;
+    const steps: { lines: string[]; done: () => boolean }[] = [
+      { lines: ["TUTORIAL 1/6", "WALK TO THE YELLOW TERMINAL", "LEFT STICK TO MOVE"], done: () => this.nearShop },
+      { lines: ["TUTORIAL 2/6", "POINT AT TURRET ON THE SCREEN", "PULL THE RIGHT TRIGGER TO BUY"], done: () => Object.values(p.inventory).some((n) => n > 0) || w.structures.length > 0 },
+      { lines: ["TUTORIAL 3/6", "POINT AT THE FLOOR", "TRIGGER TO PLACE IT · R-STICK ↕ ROTATES"], done: () => w.structures.length > 0 },
+      { lines: ["TUTORIAL 4/6", "PRESS X TO START THE WAVE"], done: () => w.phase === "wave" },
+      { lines: ["TUTORIAL 5/6", "RIGHT TRIGGER FIRES", "SWING YOUR LEFT HAND TO SMASH"], done: () => w.kills >= 3 },
+      { lines: ["TUTORIAL 6/6", "GREEN BOLTS: DUCK OR STEP ASIDE", "Y = GRENADE · LEFT GRIP = SHIELD", "COMFORT SETTINGS: NEXT TO THE TERMINAL"], done: () => this.tutT > 9 },
+    ];
+    const st = steps[this.tutStep];
+    if (!st) return;
+    this.tutT += dt;
+    this.tutShow -= dt;
+    if (this.tutShow <= 0) {
+      this.tutShow = 1.5;
+      this.vr.hud.show(st.lines, 2);
+    }
+    if (st.done()) {
+      this.tutStep++;
+      this.tutT = 0;
+      this.tutShow = 0;
+      this.audio.play("buy", undefined, 0.5);
+      this.pulse("both", 0.3, 40);
+      if (this.tutStep >= steps.length) {
+        this.tutStep = -1;
+        markTutorialDone();
+        this.vr.hud.show(["TUTORIAL DONE", "HOLD THE LINE"], 3);
+      }
+    }
+  }
+
+  /**
+   * Quest frame budget is ~13.9 ms (72 Hz). If frames keep running long,
+   * shed the prettiest, least useful things first.
+   */
+  /** a few seconds into the session: eyes under 1.3 m → you're probably seated */
+  private checkSeated(dt: number) {
+    if (this.seatedCheck < 0 || !this.inVR) return;
+    this.seatedCheck -= dt;
+    if (this.seatedCheck > 0) return;
+    this.seatedCheck = -1;
+    if (!this.settings.seated && this.camera.position.y < 1.3) {
+      this.vr.hud.show(["PLAYING SEATED?", "TURN ON SEATED MODE ON THE SCREEN", "NEXT TO THE YELLOW TERMINAL"], 7);
+    }
+  }
+
+  private updateQuality(dt: number) {
+    if (!this.inVR || this.quality >= 3) return;
+    this.frameAcc += dt;
+    this.frameN++;
+    if (this.frameAcc < 3) return;
+    const avg = this.frameAcc / this.frameN;
+    this.frameAcc = 0;
+    this.frameN = 0;
+    if (avg < 1 / 62) return;
+    this.quality++;
+    const hide = (name: string) => this.scene.traverse((o) => { if (o.name === name) o.visible = false; });
+    if (this.quality === 1) {
+      hide("embers");
+      hide("beam");
+      this.projectiles.trailEvery = 0.1;
+    } else if (this.quality === 2) {
+      hide("puddles");
+      this.halos.visible = false;
+    } else {
+      this.projectiles.trailEvery = 0.2;
+      this.arena.coreLight.distance = 14;
+    }
+  }
+
   /* ------------------------------ grabbing ------------------------------ */
 
   /**
@@ -1179,7 +1315,7 @@ export class DefenseEngine {
     const p = this.me;
     if (!p.alive) return;
     for (const side of ["right", "left"] as const) {
-      const grip = this.vr.grip(side);
+      const grip = this.grip(side);
       if (!grip) continue;
       const hand = grip.getWorldPosition(new THREE.Vector3());
       const holster = side === "right" ? this.holsterR : this.holsterL;
@@ -1236,7 +1372,7 @@ export class DefenseEngine {
 
   private picked(kind: StructureKind) {
     this.audio.play("whoosh", undefined, 0.7);
-    if (this.inVR) this.vr.pulse("both", 0.4, 60);
+    if (this.inVR) this.pulse("both", 0.4, 60);
     this.mode = kind;
     this.toast(`MOVING THE ${STRUCTURES[kind].name} — SET IT DOWN ANYWHERE`, 2.5);
     this.pushHud();
@@ -1291,7 +1427,7 @@ export class DefenseEngine {
       return;
     }
     this.audio.play("buy");
-    if (this.inVR) this.vr.pulse("right", 0.4, 40);
+    if (this.inVR) this.pulse("right", 0.4, 40);
     this.setMode(kind);
   }
 
@@ -1327,7 +1463,7 @@ export class DefenseEngine {
   private placed(kind: StructureKind, at: THREE.Vector3) {
     this.audio.play("place", at);
     this.fx.burst(at.clone().setY(0.3), 12, 0xe8c040, 3, 0.4);
-    if (this.inVR) this.vr.pulse("right", 0.5, 40);
+    if (this.inVR) this.pulse("right", 0.5, 40);
     if (this.me.inventory[kind] <= 0) this.cycleMode(true);
   }
 
@@ -1409,7 +1545,7 @@ export class DefenseEngine {
         this.overheatT = 0;
         this.audio.play("waveClear", undefined, 0.7);
         this.toast("OVERCHARGED — RAPID FIRE, NO HEAT", 2.5);
-        if (this.inVR) this.vr.pulse("both", 0.6, 150);
+        if (this.inVR) this.pulse("both", 0.6, 150);
         break;
       case "stomp": {
         // a ring of dust racing outward + a ground shake you feel in both hands
@@ -1420,19 +1556,19 @@ export class DefenseEngine {
         this.fx.explode(ev.at, 1.2);
         this.audio.play("bigExplode", ev.at, 1);
         const d = ev.at.distanceTo(this.me.pos);
-        if (this.inVR && d < 20) this.vr.pulse("both", 1 - d / 20, 300);
+        if (this.inVR && d < 20) this.pulse("both", 1 - d / 20, 300);
         break;
       }
       case "parry":
         if (ev.id !== this.myId) break;
         this.audio.play("melee", undefined, 0.9);
-        this.vr.pulse("left", 1, 90);
+        this.pulse("left", 1, 90);
         break;
       case "podLand": {
         this.fx.explode(ev.at, 1.6);
         this.audio.play("bigExplode", ev.at, 0.9);
         const d = ev.at.distanceTo(this.me.pos);
-        if (this.inVR && d < 12) this.vr.pulse("both", 0.8 * (1 - d / 12), 200);
+        if (this.inVR && d < 12) this.pulse("both", 0.8 * (1 - d / 12), 200);
         break;
       }
       case "hit":
@@ -1471,12 +1607,12 @@ export class DefenseEngine {
             const dx = ev.sx - this.me.pos.x, dz = ev.sz - this.me.pos.z;
             const side = dx * Math.cos(this.yaw) - dz * Math.sin(this.yaw);
             const d = Math.hypot(dx, dz);
-            if (d < 0.3 || Math.abs(side) < d * 0.35) this.vr.pulse("both", 0.7, 130);
-            else this.vr.pulse(side > 0 ? "right" : "left", 0.9, 160);
+            if (d < 0.3 || Math.abs(side) < d * 0.35) this.pulse("both", 0.7, 130);
+            else this.pulse(side > 0 ? "right" : "left", 0.9, 160);
           }
         } else {
           this.audio.play("hurt", undefined, 0.7);
-          if (this.inVR) this.vr.pulse("both", 0.6, 120);
+          if (this.inVR) this.pulse("both", 0.6, 120);
         }
         break;
       case "playerDown":

@@ -42,7 +42,7 @@ const GAMES: Game[] = [
     title: "REACTOR SIEGE",
     kicker: "TOWER DEFENSE · ACTION",
     blurb: "Ten waves of machines want the core. Spend scrap on turrets, tesla coils, shields and barricades — or fight them yourself.",
-    tags: ["VR", "ONLINE CO-OP 4", "DESKTOP"],
+    tags: ["VR ONLY", "ONLINE CO-OP 4"],
     accent: "#7fe8ff",
     art: (
       <div className="absolute inset-0 bg-[linear-gradient(to_bottom,#060b18_0%,#13203a_55%,#5a3020_78%,#0b0d10_78%)]">

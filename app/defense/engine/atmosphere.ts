@@ -178,6 +178,7 @@ export function buildBeams(scene: THREE.Scene) {
       const dir = aim.clone().sub(top).normalize();
       cone.position.copy(top).addScaledVector(dir, len / 2);
       cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+      cone.name = "beam";
       scene.add(cone);
     }
   }
@@ -216,6 +217,7 @@ export class Embers {
       }),
     );
     this.pts.frustumCulled = false;
+    this.pts.name = "embers";
     scene.add(this.pts);
   }
   update(dt: number, t: number) {

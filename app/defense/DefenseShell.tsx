@@ -206,7 +206,7 @@ export default function DefenseShell() {
 
       {state === "idle" && view === "main" && (!net || inRun) && (
         <Panel>
-          <div className={`${font} text-[11px] text-amber-300/70`}>A TOWER DEFENSE · VR READY</div>
+          <div className={`${font} text-[11px] text-amber-300/70`}>A VR TOWER DEFENSE · META QUEST</div>
           <h1 className={`${font} mt-3 text-5xl font-bold text-cyan-100 sm:text-6xl`} style={{ textShadow: "0 0 30px rgba(64,224,255,0.45)" }}>
             REACTOR SIEGE
           </h1>
@@ -232,10 +232,12 @@ export default function DefenseShell() {
             </p>
           ) : (
             <div className={`${font} mt-8 grid grid-cols-1 gap-x-10 gap-y-2 border-y border-cyan-200/10 py-5 text-[11px] sm:grid-cols-2`}>
-              {(vr
-                ? [
+              {/* VR-only game: the controller map is the one that matters */}
+              {(
+                [
                     ["L-STICK", "move · push fully to run"],
-                    ["R-STICK", "snap turn"],
+                    ["R-STICK ↔", "turn (snap or smooth: comfort screen)"],
+                    ["R-STICK ↕", "rotate a defense while placing"],
                     ["R-TRIGGER", "fire · place · buy"],
                     ["SWING L", "shock baton"],
                     ["A / B", "build mode / cancel"],
@@ -246,16 +248,6 @@ export default function DefenseShell() {
                     ["L-GRIP (free)", "hand shield — parries bolts"],
                     ["R-STICK CLICK", "blaster ↔ scatter"],
                     ["R-TRIGGER (free)", "repair beam on a defense"],
-                  ]
-                : [
-                    ["WASD", "move · shift to run"],
-                    ["MOUSE", "aim · click to fire"],
-                    ["R-CLICK / F", "shock baton"],
-                    ["Q / X", "cycle build items / cancel"],
-                    ["1-4", "buy at the terminal"],
-                    ["N", "start next wave"],
-                    ["H", "holster / draw"],
-                    ["E", "move a defense (from behind)"],
                   ]
               ).map(([k, a]) => (
                 <div key={k} className="flex items-center gap-3">
@@ -269,13 +261,19 @@ export default function DefenseShell() {
           )}
 
           <div className="mt-9 flex flex-wrap items-center justify-center gap-4">
-            {!touchOnly && (
+            {/* VR-only game: without a headset, say so; keep a small flat preview for testing */}
+            {!vr && (
+              <div className={`${font} w-full text-center text-[12px] leading-6 text-amber-300/85`}>
+                REACTOR SIEGE IS A VR GAME — OPEN THIS PAGE IN THE META QUEST BROWSER
+              </div>
+            )}
+            {!touchOnly && !vr && (
               <button
                 onClick={play}
                 disabled={!booted}
-                className={`${font} bg-cyan-200 px-10 py-3 text-sm font-bold text-black transition hover:bg-white disabled:opacity-40`}
+                className={`${font} border border-cyan-100/25 px-6 py-2 text-[11px] text-cyan-100/60 transition hover:border-cyan-100/60 disabled:opacity-40`}
               >
-                {booted ? "DEFEND" : "LOADING…"}
+                {booted ? "FLAT PREVIEW (TESTING)" : "LOADING…"}
               </button>
             )}
             {vr && (
