@@ -11,7 +11,8 @@
 import type { DataConnection, Peer } from "peerjs";
 
 export const MAX_PLAYERS = 4;
-const ID_PREFIX = "bkrms-lvl0-";
+/** peer ids are `bkrms-<game>-<CODE>` — a code only finds rooms of its own game */
+const idFor = (game: string, code: string) => `bkrms-${game}-${code}`;
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I
 const CODE_LEN = 5;
 export const PLAYER_COLORS = [0xe8c070, 0x6fb6e8, 0xe87080, 0x8ad48a];
@@ -79,7 +80,7 @@ type LobbyMsg =
   | { t: "start"; seed: number }
   | { t: "full" };
 
-type AnyMsg = GameMsg | LobbyMsg;
+const LOBBY = new Set(["hello", "welcome", "lobby", "start", "full"]);
 
 function randomCode() {
   let s = "";
@@ -143,7 +144,11 @@ async function openPeer(id?: string): Promise<Peer> {
   });
 }
 
-export class NetSession {
+/**
+ * `M` is the game's own message union (anything with a `t` tag that isn't a
+ * lobby message is passed through to `onGame`). Backrooms uses `GameMsg`.
+ */
+export class NetSession<M extends { t: string } = GameMsg> {
   readonly isHost: boolean;
   readonly code: string;
   myId = 0;
@@ -156,7 +161,7 @@ export class NetSession {
   onStart: ((seed: number) => void) | null = null;
   onClosed: ((reason: string) => void) | null = null;
   /** set by the running Engine; `from` is the sender's player id */
-  onGame: ((msg: GameMsg, from: number) => void) | null = null;
+  onGame: ((msg: M, from: number) => void) | null = null;
 
   private peer: Peer;
   /** host: player id -> connection */
@@ -165,7 +170,7 @@ export class NetSession {
   private hostConn: DataConnection | null = null;
   private nextId = 1;
 
-  private constructor(peer: Peer, isHost: boolean, code: string) {
+  private constructor(peer: Peer, isHost: boolean, code: string, readonly game: string) {
     this.peer = peer;
     this.isHost = isHost;
     this.code = code;
@@ -184,17 +189,17 @@ export class NetSession {
 
   /* ------------------------------ hosting ------------------------------ */
 
-  static async host(name: string): Promise<NetSession> {
+  static async host<M extends { t: string } = GameMsg>(name: string, game = "lvl0"): Promise<NetSession<M>> {
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < 4; attempt++) {
       const code = randomCode();
       try {
         const peer = await withTimeout(
-          openPeer(ID_PREFIX + code),
+          openPeer(idFor(game, code)),
           12000,
           "COULD NOT REACH THE MATCHMAKING SERVER",
         );
-        const s = new NetSession(peer, true, code);
+        const s = new NetSession<M>(peer, true, code, game);
         s.myId = 0;
         s.players = [{ id: 0, name: cleanName(name), color: PLAYER_COLORS[0] }];
         peer.on("connection", (c) => s.acceptGuest(c));
@@ -211,7 +216,7 @@ export class NetSession {
   private acceptGuest(conn: DataConnection) {
     let id = -1;
     conn.on("data", (raw) => {
-      const msg = raw as AnyMsg;
+      const msg = raw as LobbyMsg;
       if (id < 0) {
         if (msg.t !== "hello") return;
         if (this.players.length >= MAX_PLAYERS) {
@@ -233,14 +238,14 @@ export class NetSession {
         this.broadcastLobby();
         return;
       }
-      if (isGameMsg(msg)) this.onGame?.(msg, id);
+      if (!LOBBY.has((raw as { t: string }).t)) this.onGame?.(raw as M, id);
     });
     const drop = () => {
       if (id < 0 || !this.conns.has(id)) return;
       this.conns.delete(id);
       this.players = this.players.filter((p) => p.id !== id);
       this.broadcastLobby();
-      this.onGame?.({ t: "left", id }, id);
+      this.onGame?.({ t: "left", id } as unknown as M, id);
     };
     conn.on("close", drop);
     conn.on("error", drop);
@@ -261,11 +266,11 @@ export class NetSession {
 
   /* ------------------------------ joining ------------------------------ */
 
-  static async join(rawCode: string, name: string): Promise<NetSession> {
+  static async join<M extends { t: string } = GameMsg>(rawCode: string, name: string, game = "lvl0"): Promise<NetSession<M>> {
     const code = normalizeCode(rawCode);
     if (code.length !== CODE_LEN) throw new Error("THAT CODE IS 5 CHARACTERS");
     const peer = await withTimeout(openPeer(), 12000, "COULD NOT REACH THE MATCHMAKING SERVER");
-    const s = new NetSession(peer, false, code);
+    const s = new NetSession<M>(peer, false, code, game);
     try {
       await withTimeout(s.dialHost(name), 25000, "THE ROOM DID NOT ANSWER");
     } catch (e) {
@@ -277,7 +282,7 @@ export class NetSession {
 
   private dialHost(name: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const conn = this.peer.connect(ID_PREFIX + this.code, {
+      const conn = this.peer.connect(idFor(this.game, this.code), {
         reliable: true,
         serialization: "json",
       });
@@ -290,7 +295,7 @@ export class NetSession {
       });
       conn.on("open", () => conn.send({ t: "hello", name: cleanName(name) } satisfies LobbyMsg));
       conn.on("data", (raw) => {
-        const msg = raw as AnyMsg;
+        const msg = raw as LobbyMsg;
         switch (msg.t) {
           case "full":
             reject(new Error("THAT ROOM IS FULL (4 MAX)"));
@@ -312,7 +317,7 @@ export class NetSession {
             this.onStart?.(msg.seed);
             return;
           default:
-            if (isGameMsg(msg)) this.onGame?.(msg, 0);
+            if (!LOBBY.has((raw as { t: string }).t)) this.onGame?.(raw as M, 0);
         }
       });
       const lost = () => {
@@ -330,17 +335,17 @@ export class NetSession {
   /* ------------------------------ sending ------------------------------ */
 
   /** Guest: to the host. Host: to every guest. */
-  send(msg: GameMsg) {
+  send(msg: M) {
     if (this.isHost) this.broadcast(msg);
     else if (this.hostConn?.open) this.hostConn.send(msg);
   }
 
-  sendTo(id: number, msg: GameMsg) {
+  sendTo(id: number, msg: M) {
     const c = this.conns.get(id);
     if (c?.open) c.send(msg);
   }
 
-  private broadcast(msg: AnyMsg) {
+  private broadcast(msg: LobbyMsg | M) {
     for (const c of this.conns.values()) if (c.open) c.send(msg);
   }
 
@@ -378,11 +383,4 @@ export class NetSession {
 function cleanName(n: string) {
   const s = (n || "").replace(/[^\p{L}\p{N} _.-]/gu, "").trim().slice(0, 14).toUpperCase();
   return s || "STRANGER";
-}
-
-function isGameMsg(m: AnyMsg): m is GameMsg {
-  return (
-    m.t === "p" || m.t === "snap" || m.t === "act" || m.t === "ev" ||
-    m.t === "kill" || m.t === "ready" || m.t === "sync"
-  );
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import {
   useCallback,
   useEffect,
@@ -11,7 +12,7 @@ import {
 } from "react";
 import type { Engine, EngineCallbacks, GameState, HudState, MinimapState } from "./engine/Engine";
 import Minimap from "./Minimap";
-import { NetSession, normalizeCode, type NetPlayer } from "./net/Net";
+import { NetSession, normalizeCode, type NetPlayer } from "../shared/net";
 
 const GameCanvas = dynamic(() => import("./GameCanvas"), { ssr: false });
 
@@ -509,6 +510,14 @@ export default function GameShell() {
                 >
                   CREDITS
                 </button>
+                {!net && (
+                  <Link
+                    href="/"
+                    className="font-elite border border-amber-100/20 px-8 py-3 text-base tracking-[0.3em] text-amber-100/50 transition-all hover:border-amber-100/60 hover:text-amber-100/80"
+                  >
+                    ALL GAMES
+                  </Link>
+                )}
               </div>
 
               <p className="font-elite mt-6 text-[11px] tracking-[0.3em] text-amber-100/25">

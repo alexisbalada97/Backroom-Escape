@@ -1,3 +1,139 @@
+# BACKROOM ESCAPE — browser & VR minigames
+
+Opening the site shows a game picker. Each game has its own URL:
+
+| Route | Game |
+| --- | --- |
+| `/backrooms` | **Backrooms: Level 0** — first-person horror maze, VR + online co-op |
+| `/defense` | **Reactor Siege** — first-person tower defense, desktop + VR + online co-op |
+
+Shared WebXR plumbing (session, controllers, haptics, in-headset HUD)
+lives in `app/shared/vr.ts`, and the WebRTC room/invite-code layer in
+`app/shared/net.ts` (rooms are per game: a Reactor Siege code never finds a
+Backrooms room); each game lives in its own folder
+(`app/game/` for Backrooms, `app/defense/` for Reactor Siege).
+
+## Reactor Siege
+
+Ten waves of robots march on a reactor core in the middle of a walled
+yard. Kill them for **scrap**, spend it at the **yellow supply terminal**
+next to the core, carry what you bought and place it anywhere on the
+build grid. Lose the core and it's over; go down yourself and you reboot
+at the core 5 seconds later.
+
+| Defense | Cost | What it does |
+| --- | --- | --- |
+| Barricade | 30 | Blocks a cell. Robots path around it, or break through if that's much shorter |
+| Turret | 150 | Auto-cannon, ground + air, 13 m |
+| Tesla coil | 200 | Short-range arc that chains through up to 4 robots |
+| Shield | 150 | 5.5 m dome; damage to anything inside drains the dome first |
+
+Your own kit is always free: a **blaster** (hitscan, overheats instead of
+using ammo) and a **shock baton** (melee with knockback — in VR it hits
+when you actually swing your left hand).
+
+Robots: crawlers (fast, go for you), walkers, drones (fly over walls and
+shoot the core from range), brutes (wreck structures) and the Titan on
+wave 10. Kills pay 3–300 scrap; clearing a wave pays a bonus and gives
+25 s of build time (skippable).
+
+| Desktop | VR (Quest) | Action |
+| --- | --- | --- |
+| WASD / Shift | Left stick (push fully = run) | Move |
+| Mouse | Head + right hand | Aim |
+| — | Right stick | Snap turn |
+| Click | Right trigger | Fire / place / press terminal buttons |
+| Right click or F | Swing left hand | Shock baton |
+| Q / X | A / B | Cycle build items / back to blaster |
+| 1–4 near the terminal | Point + trigger | Buy |
+| N | X | Start the next wave now |
+| H | Grip with the hand at its hip | Holster / draw (blaster right hip, baton left hip) |
+| E, behind it, at the yellow handle | Grip with a **free** hand on the handle | Pick a placed defense up and move it |
+
+Every defense faces away from the core and has a yellow grab handle on its
+back (core side), so you can only pick one up from behind — not from the
+side the robots are on. A moved defense keeps its damage (moving isn't a
+free repair) and you can't switch to anything else until it's set down.
+In VR you need a free hand to grab, which is what the holsters are for.
+
+### Threats and toys (VR-first)
+
+| Enemy | What it does |
+| --- | --- |
+| Gunner | Stops at 11 m and fires slow green bolts at players first, then defenses, then the core. Bolts hit up to your real head height — step aside or duck. |
+| Bomber | Red crawler with a charge on its back; sprints at the nearest player or defense and blows up. |
+| Drop pods | Fall from the sky onto open ground anywhere, with a red ring that tightens before impact; the landing hurts what's under it and releases robots. |
+| Titan (wave 10) | Stomps every 9 s (shockwave) and calls pods onto the nearest player every 18 s. |
+
+| Defense | |
+| --- | --- |
+| Sentry | Fast, but only turns ±90° from where it faces (arc painted on the floor). |
+| Railgun | Never turns: fires one piercing shot down its line (line painted on the floor). |
+| Mine | Robots walk over it; one big blast. |
+| Cryo | Slows every robot within 5 m to 45% — pairs with railguns and mines. |
+
+Defenses face the way you point when you place them (away from you,
+snapped to 45°); in VR, flick the right stick up/down in build mode to
+rotate the preview by 45° steps. Drones also shoot at players within
+12 m. In VR, incoming bolts whizz past your head from their direction
+and a hit buzzes the controller on the side it came from.
+
+| Gadget (VR) | How |
+| --- | --- |
+| Grenades | Packs at the terminal. Y arms one in the left hand; hold the left trigger, swing, let go — thrown at your real hand speed. |
+| Hand shield | Left hand free + hold grip: blocks gunner bolts and sends them back at the robots. |
+| Scatter | Right stick click toggles the blaster to a close-range spread. |
+| Repair beam | Blaster holstered: point the right hand at a damaged defense and hold the trigger (costs scrap). |
+| Overcharge cells | Sometimes dropped by robots: walk over one for 10 s of faster fire with no heat. |
+
+During the build phase the HUD (and the VR message strip when a wave
+ends) shows what the next wave brings.
+
+### Co-op (up to 4)
+
+**PLAY ONLINE → CREATE ROOM** gives a 5-character code; friends join with
+it and the host presses **START**. Desktop and VR players can mix.
+
+- **Personal wallets.** Each survivor buys and carries their own
+  defenses. A CoD-zombies-style scoreboard (bottom right, and a line on
+  the VR wrist card) shows everyone's scrap, who's down, and what they're
+  carrying, so the team can agree on who buys what.
+- **Shared loot.** Every kill and wave bonus pays *everyone*, whoever (or
+  whichever turret) landed it — no fighting over kills, and the builder
+  earns as much as the shooter.
+- **Scaling.** Each extra survivor adds 60% robot HP and 60% to the team's
+  total loot, split evenly (2 players: each robot has 1.6× HP and each of
+  you gets 0.8× the solo reward). Simulated 1/2/4-player games end in
+  roughly the same place.
+- The host's browser runs the robots, structures, core and wallets, and
+  validates every purchase and placement; each client moves itself and
+  applies its own blaster/baton hits (no lag on your own shots — fine
+  between friends, not cheat-proof). Snapshots go out 15×/s.
+- Online, pausing doesn't stop the robots. The host must keep the tab open
+  and in front; if the host leaves, the room ends.
+
+### Look
+
+Night yard under a gradient sky with stars and a dead city skyline (lit
+windows on the facades), floodlight beams, drifting embers, wet puddles,
+painted floor markings and stacks of ribbed shipping containers. The
+reactor throws an energy column into the sky. Robots and defenses are
+built from bevelled parts with a panel-seam texture, and reflect the sky
+through a baked environment map. Everything is still generated in code.
+
+- **Desktop**: bloom, a teal/orange grade and vignette, shadows, muzzle
+  flash lights, camera shake.
+- **VR**: no post-processing (it can't run per eye in WebXR), no shadows,
+  no camera shake; the brightest lights get additive halo sprites instead
+  of bloom. Robots are instanced per part, so a full horde is ~90 draw
+  calls regardless of how many are alive.
+
+Balance was tuned with headless full-game simulations of
+`app/defense/engine/world.ts`. Roughly: with no defenses the core falls
+on wave 1; only shooting, wave 4–5; only building, wave 2–5; building and
+shooting decently wins with most of the core left. It still needs real
+playtesting.
+
 # BACKROOMS — LEVEL 0
 
 A first-person survival horror game that runs entirely in the browser.
