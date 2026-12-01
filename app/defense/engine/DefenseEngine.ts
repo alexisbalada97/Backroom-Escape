@@ -1,0 +1,1005 @@
+import * as THREE from "three";
+import { VRRig } from "../../shared/vr";
+import {
+  BATON, BLASTER, SHOP_ORDER, SPRINT_SPEED, STRUCTURES, StructureKind, WALK_SPEED, WAVES,
+  CORE_HP, PLAYER_HP, BUILD_TIME,
+} from "./config";
+import { World, Phase, toCell, cellX, cellZ, hitSphere, Enemy } from "./world";
+import { buildArena, ArenaHandles, SHOP_POS, SHOP_RADIUS } from "./arena";
+import { RobotRenderer } from "./robots";
+import { StructureRenderer, Ghost } from "./structures";
+import { Effects } from "./fx";
+import { DefenseAudio } from "./audio";
+import { ShopPanel, ShopAction } from "./shop";
+
+export type TDState = "idle" | "playing" | "paused" | "won" | "lost";
+export type Mode = "weapon" | StructureKind;
+
+export interface TDHud {
+  wave: number;
+  totalWaves: number;
+  phase: Phase;
+  buildTimer: number;
+  scrap: number;
+  core: number; // 0..1
+  hp: number; // 0..1
+  alive: boolean;
+  respawn: number;
+  heat: number;
+  overheated: boolean;
+  mode: Mode;
+  inventory: Record<StructureKind, number>;
+  nearShop: boolean;
+  enemiesLeft: number;
+  boss: number | null;
+  prompt: string | null;
+}
+
+export interface TDStats {
+  wave: number;
+  kills: number;
+  seconds: number;
+  scrap: number;
+}
+
+export interface TDCallbacks {
+  onState: (s: TDState) => void;
+  onHud: (h: TDHud) => void;
+  onToast: (msg: string) => void;
+  onStats: (s: TDStats) => void;
+}
+
+const EYE = 1.7;
+const STEP = 1 / 60;
+const RADIUS = 0.35;
+const UP = new THREE.Vector3(0, 1, 0);
+const SNAP = Math.PI / 6;
+
+export class DefenseEngine {
+  state: TDState = "idle";
+
+  private renderer: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private camera: THREE.PerspectiveCamera;
+  private world = new World();
+  private arena: ArenaHandles;
+  private robots: RobotRenderer;
+  private structures: StructureRenderer;
+  private ghost: Ghost;
+  private fx: Effects;
+  private audio = new DefenseAudio();
+  private shop: ShopPanel;
+  private vr: VRRig;
+
+  private clock = new THREE.Clock();
+  private acc = 0;
+  private elapsed = 0;
+  private startedAt = 0;
+  private hudTimer = 0;
+  private disposed = false;
+  private detach: (() => void) | null = null;
+
+  // --- player
+  private yaw = Math.PI * 0.85; // facing the core from the spawn
+  private pitch = -0.08;
+  private keys = new Set<string>();
+  private fireHeld = false;
+  private clickQueued = false;
+  private mode: Mode = "weapon";
+  private inventory: Record<StructureKind, number> = { barricade: 0, turret: 0, tesla: 0, shield: 0 };
+  private heat = 0;
+  private overheatT = 0;
+  private fireCd = 0;
+  private meleeCd = 0;
+  private swingT = 0;
+  private hurtFlash = 0;
+  private prompt: string | null = null;
+
+  // --- view models
+  private blaster: THREE.Group;
+  private blasterCoil: THREE.MeshStandardMaterial;
+  private baton: THREE.Group;
+  private batonTip = new THREE.Object3D();
+  private muzzle = new THREE.Object3D();
+  private laser: THREE.Mesh;
+
+  // --- VR
+  private dolly = new THREE.Group();
+  private vrYaw = 0;
+  private vrRecenter = 0;
+  private tipPrev = new THREE.Vector3();
+  private tipHasPrev = false;
+  private meleeHitAt = new Map<number, number>();
+  private vrExitTimer = -1;
+
+  // --- scratch
+  private vA = new THREE.Vector3();
+  private vB = new THREE.Vector3();
+  private vDir = new THREE.Vector3();
+  private qA = new THREE.Quaternion();
+  private ray = new THREE.Ray();
+  private plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  private unlockAt = -10000;
+
+  readonly touchOnly =
+    typeof window !== "undefined" &&
+    window.matchMedia?.("(pointer: coarse)").matches === true &&
+    window.matchMedia?.("(hover: none)").matches === true;
+
+  constructor(
+    private container: HTMLElement,
+    private canvas: HTMLCanvasElement,
+    private cb: TDCallbacks,
+  ) {
+    const w = container.clientWidth, h = container.clientHeight;
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    this.renderer.setSize(w, h, false);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.1;
+
+    this.camera = new THREE.PerspectiveCamera(75, w / h, 0.05, 160);
+    this.camera.rotation.order = "YXZ";
+    this.scene.add(this.camera);
+    this.scene.add(this.dolly);
+
+    this.arena = buildArena(this.scene, this.world);
+    this.arena.sun.castShadow = true;
+    this.robots = new RobotRenderer(this.scene, true);
+    this.structures = new StructureRenderer(this.scene, true);
+    this.ghost = new Ghost(this.scene);
+    this.fx = new Effects(this.scene);
+    this.shop = new ShopPanel(this.arena.shopPanelAnchor);
+
+    // view models
+    const bl = buildBlaster();
+    this.blaster = bl.root;
+    this.blasterCoil = bl.coil;
+    this.muzzle.position.set(0, 0.035, -0.33);
+    this.blaster.add(this.muzzle);
+    this.baton = buildBaton();
+    this.batonTip.position.set(0, 0, -0.62);
+    this.baton.add(this.batonTip);
+    this.laser = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.004, 0.004, 1, 6).rotateX(Math.PI / 2).translate(0, 0, -0.5),
+      new THREE.MeshBasicMaterial({ color: 0x80e0ff, transparent: true, opacity: 0.7, fog: false }),
+    );
+    this.laser.visible = false;
+    this.attachFlat();
+
+    this.vr = new VRRig(this.renderer, this.scene, this.camera);
+    this.scene.remove(this.vr.dolly); // we use our own rig
+    this.vr.onGrip = () => this.mountVR();
+    this.vr.onSessionEnd = () => this.onVREnd();
+    this.renderer.xr.addEventListener("sessionstart", () => this.onVRStart());
+
+    this.attachInput();
+    this.renderer.setAnimationLoop(this.loop);
+    this.pushHud();
+  }
+
+  /* ------------------------------ lifecycle ------------------------------ */
+
+  start() {
+    if (this.state !== "idle") return;
+    this.audio.init();
+    this.audio.resume();
+    this.begin();
+    this.lock();
+  }
+
+  startVR() {
+    if (this.state !== "idle") return;
+    const entering = this.vr.enter();
+    this.audio.init();
+    this.audio.resume();
+    this.begin();
+    void entering.then((ok) => {
+      if (!ok && !this.disposed) {
+        this.cb.onToast("COULD NOT OPEN THE HEADSET SESSION");
+        this.pause();
+      }
+    });
+  }
+
+  private begin() {
+    this.startedAt = this.elapsed;
+    this.setState("playing");
+    this.toast("BUY DEFENSES AT THE YELLOW TERMINAL — START THE FIRST WAVE WHEN READY");
+  }
+
+  resume() {
+    if (this.state !== "paused") return;
+    this.lock();
+  }
+
+  resumeVR() {
+    if (this.state !== "paused") return;
+    void this.vr.enter().then((ok) => {
+      if (this.disposed) return;
+      if (!ok) {
+        this.cb.onToast("COULD NOT OPEN THE HEADSET SESSION");
+        return;
+      }
+      this.audio.resume();
+      this.setState("playing");
+    });
+  }
+
+  pause() {
+    if (this.state !== "playing") return;
+    this.keys.clear();
+    this.fireHeld = false;
+    this.audio.suspend();
+    this.setState("paused");
+  }
+
+  /** shop actions from the React overlay (desktop shortcut list) */
+  buy(kind: StructureKind) {
+    this.doShop({ t: "buy", kind });
+  }
+
+  startWave() {
+    this.doShop({ t: "wave" });
+  }
+
+  get inVR() {
+    return this.renderer.xr.isPresenting;
+  }
+
+  private setState(s: TDState) {
+    if (this.state === s) return;
+    this.state = s;
+    this.cb.onState(s);
+  }
+
+  private toast(msg: string, secs = 3.2) {
+    this.cb.onToast(msg);
+    if (this.inVR) this.vr.hud.show(wrap(msg, 34), secs);
+  }
+
+  /* ------------------------------ pointer lock ------------------------------ */
+
+  private lock() {
+    const wait = 1350 - (performance.now() - this.unlockAt);
+    const go = () => {
+      if (this.disposed || document.pointerLockElement === this.canvas) return;
+      try {
+        const r = this.canvas.requestPointerLock() as unknown as Promise<void> | undefined;
+        r?.catch?.(() => {});
+      } catch {
+        /* needs a gesture */
+      }
+    };
+    if (wait > 0) setTimeout(go, wait);
+    else go();
+  }
+
+  private attachInput() {
+    const onMove = (e: MouseEvent) => {
+      if (this.state !== "playing" || document.pointerLockElement !== this.canvas) return;
+      if (Math.abs(e.movementX) > 500 || Math.abs(e.movementY) > 500) return;
+      this.yaw -= e.movementX * 0.0022;
+      this.pitch = Math.max(-1.5, Math.min(1.5, this.pitch - e.movementY * 0.0022));
+    };
+    const onDown = (e: MouseEvent) => {
+      if (this.state !== "playing" || this.inVR) return;
+      if (document.pointerLockElement !== this.canvas) {
+        this.lock();
+        return;
+      }
+      if (e.button === 0) {
+        this.fireHeld = true;
+        this.clickQueued = true;
+      } else if (e.button === 2) this.meleeFlat();
+    };
+    const onUp = (e: MouseEvent) => {
+      if (e.button === 0) this.fireHeld = false;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (this.state !== "playing" || this.inVR) return;
+      if (["KeyW", "KeyA", "KeyS", "KeyD", "Space", "KeyQ", "KeyF"].includes(e.code)) e.preventDefault();
+      if (e.repeat) return;
+      this.keys.add(e.code);
+      if (e.code === "KeyQ") this.cycleMode();
+      if (e.code === "KeyF") this.meleeFlat();
+      if (e.code === "KeyN" || e.code === "Enter") this.doShop({ t: "wave" });
+      if (e.code === "KeyX" && this.mode !== "weapon") this.setMode("weapon");
+      const n = ["Digit1", "Digit2", "Digit3", "Digit4"].indexOf(e.code);
+      if (n >= 0 && this.nearShop) this.doShop({ t: "buy", kind: SHOP_ORDER[n] });
+    };
+    const onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
+    const onLock = () => {
+      if (document.pointerLockElement === this.canvas) {
+        if (this.state === "paused") {
+          this.audio.resume();
+          this.setState("playing");
+        }
+      } else {
+        this.unlockAt = performance.now();
+        if (this.state === "playing" && !this.inVR) this.pause();
+      }
+    };
+    const onBlur = () => {
+      if (this.state === "playing" && !this.inVR) this.pause();
+    };
+    const onCtx = (e: Event) => e.preventDefault();
+    const onResize = () => this.onResize();
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("mouseup", onUp);
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("keyup", onKeyUp);
+    document.addEventListener("pointerlockchange", onLock);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("resize", onResize);
+    this.canvas.addEventListener("contextmenu", onCtx);
+    this.detach = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("mouseup", onUp);
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keyup", onKeyUp);
+      document.removeEventListener("pointerlockchange", onLock);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("resize", onResize);
+      this.canvas.removeEventListener("contextmenu", onCtx);
+    };
+  }
+
+  private onResize() {
+    if (this.renderer.xr.isPresenting) return;
+    const w = this.container.clientWidth, h = this.container.clientHeight;
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h, false);
+  }
+
+  /* --------------------------------- VR --------------------------------- */
+
+  /** flat mode: both tools held in front of the camera */
+  private attachFlat() {
+    this.camera.add(this.blaster, this.baton);
+    this.blaster.position.set(0.22, -0.22, -0.42);
+    this.blaster.scale.setScalar(0.85);
+    this.blaster.rotation.set(0.02, 0.04, 0);
+    this.baton.position.set(-0.34, -0.36, -0.36);
+    this.baton.rotation.set(0.2, 0.3, 0.3);
+    this.laser.removeFromParent();
+  }
+
+  private mountVR() {
+    if (!this.inVR) return;
+    const right = this.vr.grip("right"), left = this.vr.grip("left");
+    (right ?? this.camera).add(this.blaster);
+    this.blaster.position.set(0, right ? -0.01 : -0.25, right ? 0.02 : -0.4);
+    this.blaster.scale.setScalar(1);
+    this.blaster.rotation.set(0, 0, 0);
+    (left ?? this.camera).add(this.baton);
+    this.baton.position.set(0, left ? 0 : -0.3, left ? 0.05 : -0.4);
+    this.baton.rotation.set(0, 0, 0);
+    this.blaster.add(this.laser);
+    this.laser.position.copy(this.muzzle.position);
+    this.vr.attachLeft(null); // our own tools, no generic hand
+    this.vr.hud.setWristAnchor(left);
+  }
+
+  private onVRStart() {
+    this.dolly.add(this.camera);
+    this.camera.position.set(0, EYE, 0);
+    this.vrYaw = this.yaw;
+    this.dolly.rotation.set(0, this.vrYaw, 0);
+    this.vrRecenter = 4;
+    this.mountVR();
+    this.vr.hud.setActive(true, this.scene);
+    // shadows and the extra gate lights are the first things a Quest can't afford
+    this.arena.sun.castShadow = false;
+    this.robots.setShadows(false);
+    this.structures.setShadows(false);
+    this.renderer.toneMappingExposure = 1.1;
+    if (document.pointerLockElement === this.canvas) document.exitPointerLock();
+    this.toast("LEFT STICK MOVE · TRIGGER FIRE · SWING LEFT HAND TO HIT · A BUILD · X START WAVE", 6);
+  }
+
+  private onVREnd() {
+    if (this.disposed) return;
+    this.dolly.remove(this.camera);
+    this.scene.add(this.camera);
+    this.camera.rotation.order = "YXZ";
+    this.attachFlat();
+    this.vr.hud.setActive(false, this.scene);
+    this.arena.sun.castShadow = true;
+    this.robots.setShadows(true);
+    this.structures.setShadows(true);
+    this.renderer.toneMappingExposure = 1.1;
+    this.vrExitTimer = -1;
+    this.tipHasPrev = false;
+    this.onResize();
+    if (this.state === "playing") this.pause();
+  }
+
+  /* ------------------------------ the loop ------------------------------ */
+
+  private loop = () => {
+    if (this.disposed) return;
+    const dt = Math.min(0.05, this.clock.getDelta());
+    this.elapsed += dt;
+    const w = this.world;
+
+    if (this.state === "playing") {
+      if (this.inVR) this.updateVR(dt);
+      else this.updateFlat(dt);
+      this.updateWeapons(dt);
+      this.acc += dt;
+      let n = 0;
+      while (this.acc >= STEP && n < 4) {
+        w.step(STEP);
+        this.acc -= STEP;
+        n++;
+      }
+      if (n === 4) this.acc = 0;
+      this.consumeEvents();
+    } else if (this.state === "won" || this.state === "lost") {
+      w.step(dt);
+      this.consumeEvents();
+    }
+
+    this.present(dt);
+
+    this.hudTimer -= dt;
+    if (this.hudTimer <= 0) {
+      this.hudTimer = 0.1;
+      this.pushHud();
+    }
+    if (this.vrExitTimer > 0) {
+      this.vrExitTimer -= dt;
+      if (this.vrExitTimer <= 0) this.vr.exit();
+    }
+    this.renderer.render(this.scene, this.camera);
+  };
+
+  /* ------------------------------ movement ------------------------------ */
+
+  private updateFlat(dt: number) {
+    const p = this.world.player;
+    let ix = 0, iz = 0;
+    if (p.alive) {
+      if (this.keys.has("KeyW")) iz -= 1;
+      if (this.keys.has("KeyS")) iz += 1;
+      if (this.keys.has("KeyA")) ix -= 1;
+      if (this.keys.has("KeyD")) ix += 1;
+    }
+    const speed = this.keys.has("ShiftLeft") || this.keys.has("ShiftRight") ? SPRINT_SPEED : WALK_SPEED;
+    this.move(ix, iz, speed, this.yaw, dt);
+    const down = !p.alive ? 0.9 : 0;
+    this.camera.position.set(p.pos.x, EYE - down + Math.sin(this.elapsed * 9) * 0.015 * Math.min(1, Math.hypot(ix, iz)), p.pos.z);
+    this.camera.rotation.set(this.pitch, this.yaw, !p.alive ? 0.5 : 0);
+    // melee swing animation
+    this.swingT = Math.max(0, this.swingT - dt * 4);
+    const sw = Math.sin(this.swingT * Math.PI);
+    // rest low on the left; a swing sweeps the tip across the view
+    this.baton.rotation.set(0.2 + sw * 0.5, 0.3 - sw * 1.3, 0.3 - sw * 0.9);
+    this.baton.position.set(-0.34 + sw * 0.3, -0.36 + sw * 0.12, -0.36 - sw * 0.1);
+    // recoil settles
+    this.blaster.position.z += (-0.42 - this.blaster.position.z) * Math.min(1, dt * 14);
+  }
+
+  private move(ix: number, iz: number, speed: number, yaw: number, dt: number) {
+    const p = this.world.player;
+    if (ix || iz) {
+      const len = Math.hypot(ix, iz);
+      const nx = ix / Math.max(1, len), nz = iz / Math.max(1, len);
+      const s = Math.sin(yaw), c = Math.cos(yaw);
+      p.pos.x += (c * nx + s * nz) * speed * dt;
+      p.pos.z += (-s * nx + c * nz) * speed * dt;
+    }
+    this.world.collide(p.pos, RADIUS);
+  }
+
+  private updateVR(dt: number) {
+    const p = this.world.player;
+    const hands = this.vr.pollHands();
+    const cl = this.camera.position;
+    let sY = Math.sin(this.vrYaw), cY = Math.cos(this.vrYaw);
+    let offX = cl.x * cY + cl.z * sY;
+    let offZ = -cl.x * sY + cl.z * cY;
+    if (this.vrRecenter > 0) this.vrRecenter--;
+    else {
+      p.pos.x = this.dolly.position.x + offX;
+      p.pos.z = this.dolly.position.z + offZ;
+    }
+    // snap turn (applied after following the head, so it pivots about it)
+    const rx = hands.right.stickX;
+    if (this.snapArmed && Math.abs(rx) > 0.7) {
+      this.vrYaw += rx > 0 ? -SNAP : SNAP;
+      this.snapArmed = false;
+    } else if (Math.abs(rx) < 0.3) this.snapArmed = true;
+    // head yaw drives stick direction
+    this.qA.setFromAxisAngle(UP, this.vrYaw).multiply(this.camera.quaternion);
+    const dir = this.vDir.set(0, 0, -1).applyQuaternion(this.qA);
+    this.yaw = Math.atan2(-dir.x, -dir.z);
+    this.pitch = Math.asin(Math.max(-1, Math.min(1, dir.y)));
+
+    const mx = p.alive ? hands.left.stickX : 0, mz = p.alive ? hands.left.stickY : 0;
+    const mag = Math.hypot(mx, mz);
+    if (mag > 0.15) this.move(mx, mz, mag > 0.94 ? SPRINT_SPEED : WALK_SPEED, this.yaw, dt);
+    else this.world.collide(p.pos, RADIUS);
+
+    sY = Math.sin(this.vrYaw);
+    cY = Math.cos(this.vrYaw);
+    offX = cl.x * cY + cl.z * sY;
+    offZ = -cl.x * sY + cl.z * cY;
+    this.dolly.position.set(p.pos.x - offX, 0, p.pos.z - offZ);
+    this.dolly.rotation.set(0, this.vrYaw, 0);
+    this.dolly.updateMatrixWorld(true);
+
+    // buttons
+    this.fireHeld = p.alive && hands.right.trigger;
+    if (hands.right.triggerDown) this.clickQueued = true;
+    if (hands.right.aDown) this.cycleMode();
+    if (hands.right.bDown && this.mode !== "weapon") this.setMode("weapon");
+    if (hands.left.aDown) this.doShop({ t: "wave" }); // X
+    if (hands.left.triggerDown && this.mode === "weapon") this.clickQueued = true; // left trigger also clicks the shop
+
+    this.updateSwing(dt);
+    this.renderer.toneMappingExposure = 1.1 * (p.alive ? 1 - this.hurtFlash * 0.35 : 0.25);
+  }
+  private snapArmed = true;
+
+  /** VR melee: the baton hits whatever its tip passes through fast enough */
+  private updateSwing(dt: number) {
+    const tip = this.batonTip.getWorldPosition(this.vA);
+    if (!this.tipHasPrev) {
+      this.tipPrev.copy(tip);
+      this.tipHasPrev = true;
+      return;
+    }
+    const speed = tip.distanceTo(this.tipPrev) / Math.max(dt, 1e-4);
+    const vel = this.vB.subVectors(tip, this.tipPrev);
+    this.tipPrev.copy(tip);
+    if (speed < BATON.swingSpeed || !this.world.player.alive) return;
+    for (const e of this.world.enemies) {
+      if (!e.alive) continue;
+      const hs = hitSphere(e);
+      const d = Math.hypot(e.pos.x - tip.x, hs.y - tip.y, e.pos.z - tip.z);
+      if (d > hs.r + 0.25) continue;
+      const last = this.meleeHitAt.get(e.id) ?? -10;
+      if (this.elapsed - last < BATON.cooldown) continue;
+      this.meleeHitAt.set(e.id, this.elapsed);
+      const knock = vel.setY(0).normalize().multiplyScalar(BATON.knockback * 2);
+      this.world.damageEnemy(e, BATON.damage * Math.min(1.5, speed / 4), knock);
+      this.fx.burst(tip, 10, 0x80c0ff, 4, 0.3);
+      this.audio.play("melee", tip);
+      this.vr.pulse("left", 0.9, 70);
+    }
+  }
+
+  /* ------------------------------ weapons ------------------------------ */
+
+  private updateWeapons(dt: number) {
+    const p = this.world.player;
+    this.fireCd -= dt;
+    this.meleeCd -= dt;
+    this.hurtFlash = Math.max(0, this.hurtFlash - dt * 2);
+    if (this.overheatT > 0) {
+      this.overheatT -= dt;
+      this.heat = Math.max(0, this.heat - dt * BLASTER.coolRate * 0.6);
+    } else if (!this.fireHeld || this.mode !== "weapon") {
+      this.heat = Math.max(0, this.heat - dt * BLASTER.coolRate);
+    }
+    const coil = this.blasterCoil;
+    coil.emissive.setRGB(0.2 + this.heat * 1.0, 0.85 - this.heat * 0.7, 1 - this.heat * 0.95);
+    coil.emissiveIntensity = this.overheatT > 0 ? 0.6 + Math.sin(this.elapsed * 30) * 0.5 : 1.1;
+
+    // where am I aiming? (flat: screen center; VR: the blaster barrel)
+    const origin = this.vA, dir = this.vDir;
+    if (this.inVR) {
+      this.muzzle.getWorldPosition(origin);
+      this.blaster.getWorldQuaternion(this.qA);
+      dir.set(0, 0, -1).applyQuaternion(this.qA);
+    } else {
+      this.camera.getWorldPosition(origin);
+      this.camera.getWorldDirection(dir);
+    }
+
+    // 1) shop panel under the aim takes the click
+    const nearShop = this.nearShop;
+    const hover = nearShop && p.alive ? this.shop.hover(origin, dir) : null;
+    this.shop.setState({
+      scrap: this.world.scrap,
+      inventory: this.inventory,
+      phase: this.world.phase,
+      near: nearShop,
+      hover,
+      wave: this.world.wave,
+    });
+
+    // 2) build placement
+    let ghostKind: StructureKind | null = null;
+    let cell: { gx: number; gz: number } | null = null;
+    if (this.mode !== "weapon" && p.alive && !hover) {
+      this.ray.set(origin, dir);
+      const hit = this.ray.intersectPlane(this.plane, this.vB);
+      if (hit && hit.distanceTo(origin) < 14) {
+        cell = toCell(hit.x, hit.z);
+        ghostKind = this.mode;
+      }
+    }
+    const ok = cell ? this.world.canPlace(cell.gx, cell.gz) : false;
+    this.ghost.show(ghostKind, cell ? cellX(cell.gx) : 0, cell ? cellZ(cell.gz) : 0, ok);
+
+    // VR laser pointer when there is something to point at
+    if (this.inVR) {
+      const showLaser = !!hover || this.mode !== "weapon";
+      this.laser.visible = showLaser;
+      if (showLaser) {
+        const len = hover ? this.shop.hoverDist : cell ? this.vB.distanceTo(origin) : 6;
+        this.laser.scale.set(1, 1, Math.max(0.05, len));
+      }
+    }
+
+    // clicks
+    if (this.clickQueued) {
+      this.clickQueued = false;
+      if (hover) this.doShop(hover);
+      else if (this.mode !== "weapon" && cell) this.placeAt(cell.gx, cell.gz, ok);
+    }
+
+    // 3) shooting
+    if (this.mode === "weapon" && this.fireHeld && !hover && p.alive && this.fireCd <= 0 && this.overheatT <= 0) {
+      this.fireCd = 1 / BLASTER.rate;
+      this.shoot(origin, dir);
+    }
+
+    this.prompt = !p.alive
+      ? null
+      : hover
+        ? null
+        : this.mode !== "weapon"
+          ? `${this.inVR ? "[TRIGGER]" : "[CLICK]"} PLACE ${STRUCTURES[this.mode].name} ×${this.inventory[this.mode]} · ${this.inVR ? "[B]" : "[X]"} CANCEL`
+          : nearShop
+            ? this.inVR ? "POINT AT THE TERMINAL + TRIGGER TO BUY" : "AIM AT THE TERMINAL AND CLICK — OR PRESS 1-4"
+            : null;
+    if (this.inVR) this.vr.hud.setPrompt(this.prompt);
+  }
+
+  private shoot(origin: THREE.Vector3, dir: THREE.Vector3) {
+    const hit = this.world.raycastEnemy(origin, dir, BLASTER.range);
+    const muzzle = this.muzzle.getWorldPosition(new THREE.Vector3());
+    const end = new THREE.Vector3().copy(dir).multiplyScalar(hit ? hit.dist : BLASTER.range).add(origin);
+    if (!hit) {
+      // stop the bolt on the floor if it gets there first
+      if (dir.y < -0.01) {
+        const t = -origin.y / dir.y;
+        if (t < BLASTER.range) end.copy(dir).multiplyScalar(t).add(origin);
+      }
+    }
+    this.fx.tracer(muzzle, end, "player");
+    this.audio.play("blaster", undefined, 0.6);
+    if (hit) {
+      this.world.damageEnemy(hit.e, BLASTER.damage);
+      this.audio.play("hit", end, 0.7);
+    }
+    this.heat += BLASTER.heatPerShot;
+    if (this.heat >= 1) {
+      this.heat = 1;
+      this.overheatT = BLASTER.overheatLock;
+      this.audio.play("overheat", undefined, 0.8);
+      this.toast("BLASTER OVERHEATED", 1.4);
+    }
+    if (this.inVR) this.vr.pulse("right", 0.25, 25);
+    else this.blaster.position.z = -0.36; // recoil kick
+  }
+
+  private meleeFlat() {
+    if (this.state !== "playing" || this.meleeCd > 0 || !this.world.player.alive) return;
+    this.meleeCd = BATON.cooldown;
+    this.swingT = 1;
+    const p = this.world.player.pos;
+    const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw);
+    let any = false;
+    for (const e of this.world.enemies) {
+      if (!e.alive) continue;
+      const dx = e.pos.x - p.x, dz = e.pos.z - p.z;
+      const d = Math.hypot(dx, dz);
+      if (d > BATON.reach + e.def.radius || (e.def.air && e.pos.y > 2.6)) continue;
+      if (d > 0.3 && (dx * fx + dz * fz) / d < 0.45) continue;
+      this.world.damageEnemy(e, BATON.damage, new THREE.Vector3(fx, 0, fz).multiplyScalar(BATON.knockback * 2));
+      this.fx.burst(new THREE.Vector3(e.pos.x, hitSphere(e).y, e.pos.z), 10, 0x80c0ff, 4, 0.3);
+      any = true;
+    }
+    this.audio.play(any ? "melee" : "whoosh", undefined, 0.8);
+  }
+
+  /* ------------------------------ building ------------------------------ */
+
+  private get nearShop() {
+    const p = this.world.player.pos;
+    return Math.hypot(p.x - SHOP_POS.x, p.z - SHOP_POS.z) < SHOP_RADIUS + 0.6;
+  }
+
+  private doShop(a: ShopAction) {
+    if (this.state !== "playing") return;
+    if (a.t === "wave") {
+      if (this.world.phase === "ready" || this.world.phase === "build") this.world.startWaves();
+      return;
+    }
+    if (!this.nearShop) {
+      this.toast("GO TO THE YELLOW TERMINAL TO BUY");
+      return;
+    }
+    if (!this.world.buy(a.kind)) {
+      this.audio.play("deny");
+      this.toast(`NOT ENOUGH SCRAP — ${STRUCTURES[a.kind].name} COSTS ${STRUCTURES[a.kind].cost}`);
+      return;
+    }
+    this.inventory[a.kind]++;
+    this.audio.play("buy");
+    if (this.inVR) this.vr.pulse("right", 0.4, 40);
+    this.setMode(a.kind);
+  }
+
+  private placeAt(gx: number, gz: number, ok: boolean) {
+    const kind = this.mode;
+    if (kind === "weapon") return;
+    if (!ok || this.inventory[kind] <= 0) {
+      this.audio.play("deny");
+      return;
+    }
+    const s = this.world.place(kind, gx, gz);
+    if (!s) return;
+    this.inventory[kind]--;
+    this.audio.play("place", s.pos);
+    this.fx.burst(s.pos.clone().setY(0.3), 12, 0xe8c040, 3, 0.4);
+    if (this.inVR) this.vr.pulse("right", 0.5, 40);
+    if (this.inventory[kind] <= 0) this.cycleMode(true);
+  }
+
+  private setMode(m: Mode) {
+    this.mode = m;
+    this.pushHud();
+  }
+
+  /** weapon → each owned defense → weapon */
+  private cycleMode(fromEmpty = false) {
+    const owned = SHOP_ORDER.filter((k) => this.inventory[k] > 0);
+    if (owned.length === 0) {
+      this.setMode("weapon");
+      if (!fromEmpty) this.toast("NOTHING TO BUILD — BUY AT THE YELLOW TERMINAL");
+      return;
+    }
+    if (this.mode === "weapon") return this.setMode(owned[0]);
+    const i = owned.indexOf(this.mode);
+    this.setMode(i >= 0 && i + 1 < owned.length ? owned[i + 1] : fromEmpty && owned.length ? owned[0] : "weapon");
+  }
+
+  /* ------------------------------ world events ------------------------------ */
+
+  private consumeEvents() {
+    const w = this.world;
+    for (const ev of w.events) {
+      switch (ev.t) {
+        case "tracer":
+          this.fx.tracer(ev.from, ev.to, ev.kind);
+          this.audio.play(ev.kind === "drone" ? "drone" : "turret", ev.from, 0.5);
+          break;
+        case "zap":
+          this.fx.zap(ev.points);
+          this.audio.play("zap", ev.points[0], 0.8);
+          break;
+        case "explode":
+          this.fx.explode(ev.at, ev.size);
+          this.audio.play(ev.size > 2 ? "bigExplode" : "explode", ev.at, 0.9);
+          break;
+        case "coreHit":
+          this.audio.play("coreHit", undefined, 0.5);
+          break;
+        case "shieldHit":
+          this.structures.shieldHit(ev.at);
+          this.fx.burst(ev.at, 3, 0x60ffb0, 2, 0.3);
+          break;
+        case "structureLost":
+          this.toast(`${STRUCTURES[ev.s.kind].name} DESTROYED`, 2);
+          break;
+        case "playerHit":
+          this.hurtFlash = 1;
+          this.audio.play("hurt", undefined, 0.7);
+          if (this.inVR) this.vr.pulse("both", 0.6, 120);
+          break;
+        case "playerDown":
+          this.audio.play("down");
+          this.toast("YOU'RE DOWN — REBOOTING AT THE CORE…", 4);
+          this.fireHeld = false;
+          break;
+        case "playerUp":
+          this.vrRecenter = 2;
+          this.toast("BACK ONLINE", 1.5);
+          break;
+        case "waveStart":
+          this.audio.play("waveStart");
+          this.toast(`WAVE ${ev.wave}/${WAVES.length}${ev.wave === WAVES.length ? " — THE TITAN IS COMING" : ""}`, 4);
+          break;
+        case "waveClear":
+          this.audio.play("waveClear");
+          if (ev.wave < WAVES.length) {
+            this.toast(`WAVE ${ev.wave} CLEARED · +${ev.bonus} SCRAP · ${BUILD_TIME}s TO BUILD`, 4);
+          }
+          break;
+        case "won":
+          this.finish("won");
+          break;
+        case "lost":
+          this.finish("lost");
+          break;
+      }
+    }
+    w.events.length = 0;
+  }
+
+  private finish(s: "won" | "lost") {
+    this.audio.play(s === "won" ? "win" : "lose");
+    this.setState(s);
+    this.cb.onStats({
+      wave: this.world.wave,
+      kills: this.world.kills,
+      seconds: Math.floor(this.elapsed - this.startedAt),
+      scrap: this.world.scrapEarned,
+    });
+    if (document.pointerLockElement === this.canvas) document.exitPointerLock();
+    if (this.inVR) {
+      this.vr.hud.show([s === "won" ? "THE CORE HOLDS" : "THE CORE IS LOST"], 3);
+      this.vrExitTimer = 3.5;
+    }
+  }
+
+  /* ------------------------------ presentation ------------------------------ */
+
+  private present(dt: number) {
+    const w = this.world;
+    const camPos = this.camera.getWorldPosition(this.vB);
+    this.robots.update(w.enemies, this.elapsed);
+    this.structures.sync(w.structures, dt, camPos, this.elapsed);
+    this.fx.update(dt);
+
+    // core: spin, pulse, and bleed from cyan to red as it is hurt
+    const f = w.coreHp / CORE_HP;
+    this.arena.coreRings.forEach((r, i) => {
+      r.rotation.x = this.elapsed * (0.6 + i * 0.4);
+      r.rotation.y = this.elapsed * (0.9 - i * 0.3);
+    });
+    this.arena.coreGlow.emissive.setRGB(0.19 + (1 - f) * 0.8, 0.88 * f + 0.1, 1 * f + 0.05);
+    this.arena.coreGlow.emissiveIntensity = 1.25 + Math.sin(this.elapsed * (2 + (1 - f) * 8)) * 0.3;
+    this.arena.coreLight.color.copy(this.arena.coreGlow.emissive);
+    this.arena.coreLight.intensity = w.phase === "lost" ? 0 : 22 + Math.sin(this.elapsed * 3) * 3;
+    const bar = this.arena.coreBar;
+    bar.scale.x = Math.max(0.001, f);
+    (bar.material as THREE.MeshBasicMaterial).color.copy(this.arena.coreGlow.emissive);
+    const yawToCam = Math.atan2(camPos.x, camPos.z);
+    bar.rotation.y = this.arena.coreBarBg.rotation.y = yawToCam;
+    (this.arena.shopZone.material as THREE.MeshBasicMaterial).opacity = this.nearShop ? 0.9 : 0.45 + Math.sin(this.elapsed * 3) * 0.1;
+
+    this.audio.setListener(camPos, this.yaw);
+    this.audio.setCoreHealth(f);
+    if (this.inVR) this.vr.hud.update(dt);
+  }
+
+  private pushHud() {
+    const w = this.world, p = w.player;
+    const titan = w.enemies.find((e: Enemy) => e.alive && e.def.kind === "titan");
+    const hud: TDHud = {
+      wave: w.wave,
+      totalWaves: WAVES.length,
+      phase: w.phase,
+      buildTimer: Math.ceil(w.buildTimer),
+      scrap: w.scrap,
+      core: w.coreHp / CORE_HP,
+      hp: p.hp / PLAYER_HP,
+      alive: p.alive,
+      respawn: Math.ceil(p.respawnT),
+      heat: this.heat,
+      overheated: this.overheatT > 0,
+      mode: this.mode,
+      inventory: { ...this.inventory },
+      nearShop: this.nearShop,
+      enemiesLeft: w.aliveEnemies,
+      boss: titan ? titan.hp / titan.maxHp : null,
+      prompt: this.prompt,
+    };
+    this.cb.onHud(hud);
+    if (this.inVR) {
+      const phase = w.phase === "ready" ? "READY — [X] START" : w.phase === "build" ? `BUILD ${hud.buildTimer}s — [X] SKIP` : w.phase === "wave" ? `${hud.enemiesLeft} HOSTILES` : w.phase.toUpperCase();
+      this.vr.hud.setStatus({
+        lines: [
+          { text: `WAVE ${Math.max(1, w.wave)}/${WAVES.length} · ${phase}`, bold: true },
+          { text: `SCRAP ${w.scrap}`, color: "#f0d070" },
+          { text: `CORE ${Math.round(hud.core * 100)}% · HP ${Math.round(hud.hp * 100)}%`, color: hud.hp < 0.35 ? "#ff8080" : undefined },
+          { text: this.mode === "weapon" ? `BLASTER${hud.overheated ? " — OVERHEAT" : ""}` : `BUILD ${STRUCTURES[this.mode].name} ×${this.inventory[this.mode]}`, color: "#a0e0ff" },
+          ...(hud.boss !== null ? [{ text: `TITAN ${Math.round(hud.boss * 100)}%`, color: "#ff6060" }] : []),
+        ],
+        bar: hud.core,
+        barColor: hud.core > 0.5 ? "#40e0ff" : hud.core > 0.25 ? "#f0c040" : "#ff4040",
+      });
+    }
+  }
+
+  /* ------------------------------ teardown ------------------------------ */
+
+  dispose() {
+    this.disposed = true;
+    this.renderer.setAnimationLoop(null);
+    this.detach?.();
+    if (document.pointerLockElement === this.canvas) document.exitPointerLock();
+    this.vr.dispose();
+    this.audio.dispose();
+    this.scene.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh) {
+        m.geometry?.dispose();
+        const mats = Array.isArray(m.material) ? m.material : [m.material];
+        for (const mat of mats) {
+          (mat as THREE.MeshStandardMaterial).map?.dispose();
+          mat.dispose();
+        }
+      }
+    });
+    this.renderer.dispose();
+  }
+}
+
+/* ------------------------------ view models ------------------------------ */
+
+function buildBlaster() {
+  const root = new THREE.Group();
+  const body = new THREE.MeshStandardMaterial({ color: 0x2c3036, metalness: 0.7, roughness: 0.35 });
+  const trim = new THREE.MeshStandardMaterial({ color: 0xc9a227, metalness: 0.4, roughness: 0.5 });
+  const coil = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x40e0ff, emissiveIntensity: 1.1 });
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.09, 0.26), body);
+  frame.position.set(0, 0.03, -0.1);
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.14, 10).rotateX(Math.PI / 2), body);
+  barrel.position.set(0, 0.035, -0.27);
+  const cell = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.12, 10).rotateX(Math.PI / 2), coil);
+  cell.position.set(0, 0.085, -0.1);
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.12, 0.05), body);
+  grip.position.set(0, -0.045, 0.0);
+  grip.rotation.x = 0.3;
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.062, 0.015, 0.2), trim);
+  stripe.position.set(0, 0.0, -0.1);
+  root.add(frame, barrel, cell, grip, stripe);
+  return { root, coil };
+}
+
+function buildBaton() {
+  const root = new THREE.Group();
+  const handle = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.02, 0.022, 0.18, 10).rotateX(Math.PI / 2),
+    new THREE.MeshStandardMaterial({ color: 0x1b1d21, roughness: 0.8 }),
+  );
+  handle.position.z = 0.02;
+  const shaft = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.014, 0.018, 0.5, 10).rotateX(Math.PI / 2),
+    new THREE.MeshStandardMaterial({ color: 0x8a9098, metalness: 0.8, roughness: 0.3 }),
+  );
+  shaft.position.z = -0.32;
+  const tip = new THREE.Mesh(
+    new THREE.SphereGeometry(0.035, 12, 8),
+    new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x70b0ff, emissiveIntensity: 1.2 }),
+  );
+  tip.position.z = -0.6;
+  root.add(handle, shaft, tip);
+  return root;
+}
+
+function wrap(text: string, width: number): string[] {
+  const out: string[] = [];
+  let line = "";
+  for (const word of text.split(" ")) {
+    if ((line + " " + word).trim().length > width) {
+      out.push(line.trim());
+      line = word;
+    } else line += " " + word;
+  }
+  if (line.trim()) out.push(line.trim());
+  return out;
+}

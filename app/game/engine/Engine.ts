@@ -7,7 +7,7 @@ import { GameAudio } from "./audio";
 import { GameFX } from "./fx";
 import { Items, TOTAL_PAGES } from "./items";
 import { randRange } from "./rng";
-import { VRRig } from "./vr";
+import { VRRig } from "../../shared/vr";
 import { RemoteAvatar } from "./avatar";
 import type { ActKind, GameMsg, NetSession, PlayerSnap } from "../net/Net";
 import { MAX_PLAYERS } from "../net/Net";
@@ -1607,13 +1607,17 @@ export class Engine {
           5,
         );
       }
+      const net = this.netStatus();
       this.vr.hud.setStatus({
-        objective,
-        pages: `PAGES ${this.items.collected}/${TOTAL_PAGES} · ${this.player.floor === 0 ? "GROUND" : `FLOOR ${this.player.floor}`}`,
-        stamina: this.player.stamina,
-        torch: this.player.flashlightOn,
-        sneaking: this.player.sneaking,
-        net: this.netStatus(),
+        lines: [
+          { text: objective, bold: true },
+          { text: `PAGES ${this.items.collected}/${TOTAL_PAGES} · ${this.player.floor === 0 ? "GROUND" : `FLOOR ${this.player.floor}`}` },
+          { text: `TORCH ${this.player.flashlightOn ? "ON" : "OFF"}  [A]` },
+          { text: `SNEAK ${this.player.sneaking ? "ON" : "OFF"}  [X]` },
+          ...(net ? [{ text: net, color: "rgba(160,220,255,0.85)" }] : []),
+        ],
+        bar: this.player.stamina,
+        barColor: this.player.stamina < 0.25 ? "#e06060" : "#f0dca8",
       });
     }
     const floor = this.player.floor;

@@ -1,3 +1,57 @@
+# BACKROOM ESCAPE — browser & VR minigames
+
+Opening the site shows a game picker. Each game has its own URL:
+
+| Route | Game |
+| --- | --- |
+| `/backrooms` | **Backrooms: Level 0** — first-person horror maze, VR + online co-op |
+| `/defense` | **Reactor Siege** — first-person tower defense, desktop + VR |
+
+Shared WebXR plumbing (session, controllers, haptics, in-headset HUD)
+lives in `app/shared/vr.ts`; each game lives in its own folder
+(`app/game/` for Backrooms, `app/defense/` for Reactor Siege).
+
+## Reactor Siege
+
+Ten waves of robots march on a reactor core in the middle of a walled
+yard. Kill them for **scrap**, spend it at the **yellow supply terminal**
+next to the core, carry what you bought and place it anywhere on the
+build grid. Lose the core and it's over; go down yourself and you reboot
+at the core 5 seconds later.
+
+| Defense | Cost | What it does |
+| --- | --- | --- |
+| Barricade | 30 | Blocks a cell. Robots path around it, or break through if that's much shorter |
+| Turret | 150 | Auto-cannon, ground + air, 13 m |
+| Tesla coil | 200 | Short-range arc that chains through up to 4 robots |
+| Shield | 150 | 5.5 m dome; damage to anything inside drains the dome first |
+
+Your own kit is always free: a **blaster** (hitscan, overheats instead of
+using ammo) and a **shock baton** (melee with knockback — in VR it hits
+when you actually swing your left hand).
+
+Robots: crawlers (fast, go for you), walkers, drones (fly over walls and
+shoot the core from range), brutes (wreck structures) and the Titan on
+wave 10. Kills pay 3–300 scrap; clearing a wave pays a bonus and gives
+25 s of build time (skippable).
+
+| Desktop | VR (Quest) | Action |
+| --- | --- | --- |
+| WASD / Shift | Left stick (push fully = run) | Move |
+| Mouse | Head + right hand | Aim |
+| — | Right stick | Snap turn |
+| Click | Right trigger | Fire / place / press terminal buttons |
+| Right click or F | Swing left hand | Shock baton |
+| Q / X | A / B | Cycle build items / back to blaster |
+| 1–4 near the terminal | Point + trigger | Buy |
+| N | X | Start the next wave now |
+
+Balance was tuned with headless full-game simulations of
+`app/defense/engine/world.ts`. Roughly: with no defenses the core falls
+on wave 1; only shooting, wave 4–5; only building, wave 2–5; building and
+shooting decently wins with most of the core left. It still needs real
+playtesting.
+
 # BACKROOMS — LEVEL 0
 
 A first-person survival horror game that runs entirely in the browser.

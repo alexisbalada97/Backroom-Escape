@@ -25,6 +25,31 @@ export interface VRInput {
 
 type Hand = "left" | "right";
 
+/** One controller's buttons. On Quest: a/b = A/B on the right, X/Y on the left. */
+export interface VRHandState {
+  connected: boolean;
+  stickX: number;
+  stickY: number;
+  trigger: boolean;
+  triggerDown: boolean;
+  grip: boolean;
+  gripDown: boolean;
+  stick: boolean;
+  stickDown: boolean;
+  a: boolean;
+  aDown: boolean;
+  b: boolean;
+  bDown: boolean;
+}
+
+function emptyHand(): VRHandState {
+  return {
+    connected: false, stickX: 0, stickY: 0,
+    trigger: false, triggerDown: false, grip: false, gripDown: false,
+    stick: false, stickDown: false, a: false, aDown: false, b: false, bDown: false,
+  };
+}
+
 const SNAP = Math.PI / 6;
 
 export class VRRig {
@@ -39,6 +64,8 @@ export class VRRig {
   private leftHand: THREE.Group;
   private prev = new Map<string, boolean>();
   private snapArmed = true;
+  private rawPrev = new Map<string, boolean>();
+  private hands = { left: emptyHand(), right: emptyHand() };
   private input: VRInput = { moveX: 0, moveZ: 0, snap: 0, interact: false, torch: false, sneak: false };
 
   static async supported(): Promise<boolean> {
@@ -188,6 +215,43 @@ export class VRRig {
     return inp;
   }
 
+  /**
+   * Raw state of both controllers (for games with their own button map).
+   * `*Down` fields are true only on the frame the button went down.
+   */
+  pollHands(): { left: VRHandState; right: VRHandState } {
+    const out = this.hands;
+    for (const h of [out.left, out.right]) {
+      h.connected = false;
+      h.stickX = h.stickY = 0;
+      h.trigger = h.grip = h.a = h.b = h.stick = false;
+      h.triggerDown = h.gripDown = h.aDown = h.bDown = h.stickDown = false;
+    }
+    const session = this.session;
+    if (!session) return out;
+    for (const src of session.inputSources) {
+      const gp = src.gamepad;
+      if (!gp || (src.handedness !== "left" && src.handedness !== "right")) continue;
+      const h = out[src.handedness];
+      h.connected = true;
+      h.stickX = gp.axes.length >= 4 ? gp.axes[2] : gp.axes[0] ?? 0;
+      h.stickY = gp.axes.length >= 4 ? gp.axes[3] : gp.axes[1] ?? 0;
+      const btn = (i: number, key: string): [boolean, boolean] => {
+        const now = gp.buttons[i]?.pressed === true;
+        const k = `${src.handedness}:${key}`;
+        const was = this.rawPrev.get(k) ?? false;
+        this.rawPrev.set(k, now);
+        return [now, now && !was];
+      };
+      [h.trigger, h.triggerDown] = btn(0, "t");
+      [h.grip, h.gripDown] = btn(1, "g");
+      [h.stick, h.stickDown] = btn(3, "s");
+      [h.a, h.aDown] = btn(4, "a");
+      [h.b, h.bDown] = btn(5, "b");
+    }
+    return out;
+  }
+
   pulse(hand: Hand | "both", intensity: number, ms: number) {
     const session = this.session;
     if (!session) return;
@@ -212,13 +276,19 @@ export class VRRig {
 
 /* --------------------------------- HUD --------------------------------- */
 
+export interface VRWristLine {
+  text: string;
+  /** CSS color, defaults to warm white */
+  color?: string;
+  bold?: boolean;
+}
+
+/** What the wrist card shows: a title + a few lines + an optional bar. */
 export interface VRHudStatus {
-  objective: string;
-  pages: string;
-  stamina: number;
-  torch: boolean;
-  sneaking: boolean;
-  net: string | null;
+  lines: VRWristLine[];
+  /** 0..1, drawn under the lines (stamina, core health…) */
+  bar?: number;
+  barColor?: string;
 }
 
 /**
@@ -325,7 +395,7 @@ export class VRHud {
       this.camera.getWorldPosition(this.vB);
       this.wristMesh.lookAt(this.vB);
       const s = this.status;
-      const key = `${s.objective}|${s.pages}|${Math.round(s.stamina * 20)}|${s.torch}|${s.sneaking}|${s.net}`;
+      const key = `${s.lines.map((l) => l.text + (l.color ?? "")).join("|")}|${Math.round((s.bar ?? -1) * 40)}|${s.barColor}`;
       if (key !== this.wristKey) {
         this.wristKey = key;
         this.drawWrist(s);
@@ -380,23 +450,19 @@ export class VRHud {
     g.strokeRect(2, 2, c.width - 4, c.height - 4);
     g.textAlign = "left";
     g.textBaseline = "top";
-    g.fillStyle = "#fff1c8";
-    g.font = "bold 30px monospace";
-    g.fillText(s.objective, 22, 20, c.width - 44);
-    g.font = "28px monospace";
-    g.fillStyle = "rgba(255,236,190,0.8)";
-    g.fillText(s.pages, 22, 70);
-    g.fillText(`TORCH ${s.torch ? "ON" : "OFF"}  [A]`, 22, 112);
-    g.fillText(`SNEAK ${s.sneaking ? "ON" : "OFF"}  [X]`, 22, 152);
-    // stamina bar
-    g.fillStyle = "rgba(255,255,255,0.12)";
-    g.fillRect(22, 202, c.width - 44, 14);
-    g.fillStyle = s.stamina < 0.25 ? "#e06060" : "#f0dca8";
-    g.fillRect(22, 202, (c.width - 44) * s.stamina, 14);
-    if (s.net) {
-      g.fillStyle = "rgba(160,220,255,0.85)";
-      g.font = "24px monospace";
-      g.fillText(s.net, 22, 240, c.width - 44);
+    let y = 18;
+    for (const l of s.lines.slice(0, 6)) {
+      g.font = l.bold ? "bold 30px monospace" : "26px monospace";
+      g.fillStyle = l.color ?? (l.bold ? "#fff1c8" : "rgba(255,236,190,0.82)");
+      g.fillText(l.text, 22, y, c.width - 44);
+      y += l.bold ? 46 : 38;
+    }
+    if (s.bar !== undefined) {
+      const by = c.height - 34;
+      g.fillStyle = "rgba(255,255,255,0.12)";
+      g.fillRect(22, by, c.width - 44, 14);
+      g.fillStyle = s.barColor ?? "#f0dca8";
+      g.fillRect(22, by, (c.width - 44) * Math.max(0, Math.min(1, s.bar)), 14);
     }
     this.wristTex.needsUpdate = true;
   }
