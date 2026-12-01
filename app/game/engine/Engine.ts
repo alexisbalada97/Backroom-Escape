@@ -9,8 +9,8 @@ import { Items, TOTAL_PAGES } from "./items";
 import { randRange } from "./rng";
 import { VRRig } from "../../shared/vr";
 import { RemoteAvatar } from "./avatar";
-import type { ActKind, GameMsg, NetSession, PlayerSnap } from "../net/Net";
-import { MAX_PLAYERS } from "../net/Net";
+import type { ActKind, GameMsg, NetSession, PlayerSnap } from "../../shared/net";
+import { MAX_PLAYERS } from "../../shared/net";
 
 export type GameState = "idle" | "playing" | "paused" | "dying" | "dead" | "won";
 

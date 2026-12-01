@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { PlayerSnap } from "../net/Net";
+import type { PlayerSnap } from "../../shared/net";
 
 /**
  * Another survivor, as everyone else sees them: a plain articulated body in

@@ -131,6 +131,18 @@ export const ENEMIES: Record<EnemyKind, EnemyDef> = {
   titan: { kind: "titan", hp: 5200, speed: 0.85, damage: 130, attackEvery: 2.1, structureMult: 2.5, reward: 300, radius: 1.7, air: false, attackRange: 2.6 },
 };
 
+/* ------------------------------- co-op -------------------------------- */
+
+/**
+ * Each extra survivor adds this much to robot HP — and to the team's total
+ * loot, which is then split evenly (so nobody fights over who got the kill,
+ * and the builder earns as much as the shooter).
+ */
+export const COOP_SCALE_PER_PLAYER = 0.6;
+export function teamScale(players: number) {
+  return 1 + COOP_SCALE_PER_PLAYER * (Math.max(1, players) - 1);
+}
+
 /** each wave adds this fraction of base HP (wave 10 robots are tougher) */
 export const HP_SCALE_PER_WAVE = 0.17;
 

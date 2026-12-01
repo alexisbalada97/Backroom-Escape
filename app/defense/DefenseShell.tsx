@@ -5,6 +5,10 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DefenseEngine, TDCallbacks, TDHud, TDState, TDStats } from "./engine/DefenseEngine";
 import { SHOP_ORDER, STRUCTURES, WAVES } from "./engine/config";
+import { NetSession, normalizeCode, type NetPlayer } from "../shared/net";
+import type { TDMsg } from "./engine/netsync";
+
+type TDNet = NetSession<TDMsg>;
 
 const DefenseCanvas = dynamic(() => import("./DefenseCanvas"), { ssr: false });
 
@@ -22,6 +26,22 @@ export default function DefenseShell() {
   const [stats, setStats] = useState<TDStats | null>(null);
   const vr = useVRSupport();
   const touchOnly = useTouchOnly();
+
+  // ---- online co-op
+  const [net, setNet] = useState<TDNet | null>(null);
+  const [lobby, setLobby] = useState<NetPlayer[]>([]);
+  const [inRun, setInRun] = useState(false);
+  const [view, setView] = useState<"main" | "online">("main");
+  const [busy, setBusy] = useState(false);
+  const [netError, setNetError] = useState<string | null>(null);
+  const [name, setName] = useState(() => {
+    try {
+      return typeof window === "undefined" ? "" : localStorage.getItem("backrooms:name") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [code, setCode] = useState("");
 
   const cbRef = useRef<TDCallbacks>({
     onState: (s) => setState(s),
@@ -63,9 +83,59 @@ export default function DefenseShell() {
     setRunId((r) => r + 1);
   };
 
+  const wire = (s: TDNet) => {
+    s.onLobby = (ps) => setLobby([...ps]);
+    s.onStart = () => {
+      setInRun(true);
+      setView("main");
+      reset(false); // everyone remounts into a fresh run together
+    };
+    s.onClosed = (reason) => {
+      setNet(null);
+      setInRun(false);
+      setLobby([]);
+      setNetError(reason);
+      setView("online");
+      reset(false);
+    };
+    setNet(s);
+    setLobby([...s.players]);
+  };
+  const connect = async (fn: () => Promise<TDNet>) => {
+    if (busy) return;
+    setBusy(true);
+    setNetError(null);
+    try {
+      localStorage.setItem("backrooms:name", name.trim());
+    } catch {
+      /* storage blocked */
+    }
+    try {
+      const s = await fn();
+      wire(s);
+      if (s.seed !== null) s.onStart?.(s.seed); // joined a run already going
+    } catch (e) {
+      setNetError(e instanceof Error ? e.message.toUpperCase() : "CONNECTION FAILED");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const host = () => connect(() => NetSession.host<TDMsg>(name, "td"));
+  const join = () => connect(() => NetSession.join<TDMsg>(code, name, "td"));
+  const startRun = () => net?.startRun((Date.now() ^ (Math.random() * 0xffffff)) >>> 0);
+  const leave = () => {
+    net?.close();
+    setNet(null);
+    setInRun(false);
+    setLobby([]);
+    setView("main");
+    reset(false);
+  };
+  useEffect(() => () => net?.close(), [net]);
+
   return (
     <div className="fixed inset-0 select-none overflow-hidden bg-[#05070b] text-cyan-50">
-      <DefenseCanvas key={runId} callbacksRef={cbRef} onReady={onReady} />
+      <DefenseCanvas key={runId} callbacksRef={cbRef} onReady={onReady} net={inRun ? net : null} />
 
       {toast && (
         <div className={`${font} pointer-events-none absolute left-1/2 top-[9%] z-20 -translate-x-1/2 border border-cyan-300/25 bg-black/75 px-5 py-2 text-center text-[12px] text-cyan-100`}>
@@ -75,7 +145,32 @@ export default function DefenseShell() {
 
       {state === "playing" && hud && <Hud hud={hud} />}
 
-      {state === "idle" && (
+      {state === "idle" && view === "online" && !net && (
+        <Panel>
+          <OnlinePanel
+            name={name}
+            setName={setName}
+            code={code}
+            setCode={(c) => setCode(normalizeCode(c))}
+            busy={busy}
+            error={netError}
+            onHost={host}
+            onJoin={join}
+            onBack={() => {
+              setNetError(null);
+              setView("main");
+            }}
+          />
+        </Panel>
+      )}
+
+      {state === "idle" && net && !inRun && (
+        <Panel>
+          <Lobby net={net} players={lobby} onStart={startRun} onLeave={leave} />
+        </Panel>
+      )}
+
+      {state === "idle" && view === "main" && (!net || inRun) && (
         <Panel>
           <div className={`${font} text-[11px] text-amber-300/70`}>A TOWER DEFENSE · VR READY</div>
           <h1 className={`${font} mt-3 text-5xl font-bold text-cyan-100 sm:text-6xl`} style={{ textShadow: "0 0 30px rgba(64,224,255,0.45)" }}>
@@ -87,6 +182,15 @@ export default function DefenseShell() {
             tesla coils and shields — and when the scrap runs dry, it&apos;s
             you, a blaster and a shock baton.
           </p>
+
+          {net && (
+            <div className={`${font} mt-6 border border-cyan-300/25 bg-cyan-300/5 px-6 py-3 text-center text-[11px] text-cyan-100/75`}>
+              ONLINE · ROOM {net.code} · {lobby.map((p) => p.name).join(" · ")}
+              <div className="mt-1 text-[10px] text-cyan-100/45">
+                SAME YARD, SAME CORE. YOUR OWN SCRAP — EVERY KILL PAYS EVERYONE.
+              </div>
+            </div>
+          )}
 
           {touchOnly ? (
             <p className={`${font} mt-8 max-w-sm text-center text-[12px] leading-6 text-amber-300/80`}>
@@ -135,6 +239,18 @@ export default function DefenseShell() {
                 ENTER VR
               </button>
             )}
+            {net ? (
+              <button onClick={leave} className={`${font} border border-red-300/40 px-8 py-3 text-sm text-red-200/80 transition hover:border-red-300`}>
+                LEAVE ROOM
+              </button>
+            ) : (
+              <button
+                onClick={() => setView("online")}
+                className={`${font} border border-cyan-300/50 px-8 py-3 text-sm text-cyan-100 transition hover:bg-cyan-300/10`}
+              >
+                PLAY ONLINE
+              </button>
+            )}
             <Link href="/" className={`${font} border border-cyan-100/30 px-8 py-3 text-sm text-cyan-100/70 transition hover:border-cyan-100/80`}>
               ALL GAMES
             </Link>
@@ -145,7 +261,9 @@ export default function DefenseShell() {
       {state === "paused" && (
         <Panel dim>
           <h2 className={`${font} text-4xl text-cyan-100`}>PAUSED</h2>
-          <p className={`${font} mt-3 text-[12px] text-cyan-100/45`}>the machines are waiting.</p>
+          <p className={`${font} mt-3 text-[12px] text-cyan-100/45`}>
+            {net ? "online the machines don't wait — they can still hit you here." : "the machines are waiting."}
+          </p>
           {vr && (
             <Armed onClick={() => engineRef.current?.resumeVR()} className={`${font} mt-8 bg-amber-300 px-10 py-3 text-sm font-bold text-black`}>
               RESUME IN VR
@@ -154,8 +272,8 @@ export default function DefenseShell() {
           <Armed onClick={() => engineRef.current?.resume()} className={`${font} ${vr ? "mt-4" : "mt-8"} border border-cyan-100/40 px-10 py-3 text-sm text-cyan-100`}>
             RESUME
           </Armed>
-          <Armed onClick={() => reset(false)} className={`${font} mt-4 border border-cyan-100/15 px-10 py-2.5 text-[12px] text-cyan-100/50`}>
-            ABANDON RUN
+          <Armed onClick={() => (net ? leave() : reset(false))} className={`${font} mt-4 border border-cyan-100/15 px-10 py-2.5 text-[12px] text-cyan-100/50`}>
+            {net ? "LEAVE ROOM" : "ABANDON RUN"}
           </Armed>
         </Panel>
       )}
@@ -175,12 +293,28 @@ export default function DefenseShell() {
             </p>
           )}
           <div className="mt-9 flex flex-wrap justify-center gap-4">
-            <Armed onClick={() => reset(!lastVR.current)} className={`${font} bg-cyan-200 px-10 py-3 text-sm font-bold text-black`}>
-              PLAY AGAIN
-            </Armed>
-            <Link href="/" className={`${font} border border-cyan-100/30 px-8 py-3 text-sm text-cyan-100/70`}>
-              ALL GAMES
-            </Link>
+            {net ? (
+              net.isHost ? (
+                <Armed onClick={startRun} className={`${font} bg-cyan-200 px-10 py-3 text-sm font-bold text-black`}>
+                  NEW RUN FOR EVERYONE
+                </Armed>
+              ) : (
+                <p className={`${font} self-center text-[12px] text-cyan-100/60`}>WAITING FOR THE HOST TO START A NEW RUN…</p>
+              )
+            ) : (
+              <Armed onClick={() => reset(!lastVR.current)} className={`${font} bg-cyan-200 px-10 py-3 text-sm font-bold text-black`}>
+                PLAY AGAIN
+              </Armed>
+            )}
+            {net ? (
+              <Armed onClick={leave} className={`${font} border border-red-300/40 px-8 py-3 text-sm text-red-200/80`}>
+                LEAVE ROOM
+              </Armed>
+            ) : (
+              <Link href="/" className={`${font} border border-cyan-100/30 px-8 py-3 text-sm text-cyan-100/70`}>
+                ALL GAMES
+              </Link>
+            )}
           </div>
         </Panel>
       )}
@@ -235,6 +369,7 @@ function Hud({ hud }: { hud: TDHud }) {
 
       <div className="absolute right-5 top-4 text-right text-lg font-bold text-amber-300">
         {hud.scrap} <span className="text-[11px] font-normal text-amber-300/70">SCRAP</span>
+        {hud.net && <div className="mt-1 text-[10px] font-normal text-cyan-200/60">{hud.net}</div>}
       </div>
 
       <div className="absolute bottom-5 left-5 flex flex-col gap-2 text-[11px]">
@@ -267,6 +402,92 @@ function Hud({ hud }: { hud: TDHud }) {
           <div className="text-2xl text-red-200">REBOOTING… {hud.respawn}</div>
         </div>
       )}
+    </div>
+  );
+}
+
+/* ------------------------------ online UI ------------------------------ */
+
+const field = `${font} w-full border border-cyan-100/25 bg-black/50 px-4 py-2.5 text-center text-sm text-cyan-50 outline-none placeholder:text-cyan-100/25 focus:border-cyan-200/70`;
+
+function OnlinePanel(p: {
+  name: string;
+  setName: (v: string) => void;
+  code: string;
+  setCode: (v: string) => void;
+  busy: boolean;
+  error: string | null;
+  onHost: () => void;
+  onJoin: () => void;
+  onBack: () => void;
+}) {
+  return (
+    <div className="flex w-full max-w-sm flex-col items-center">
+      <h2 className={`${font} text-3xl font-bold text-cyan-100`}>CO-OP</h2>
+      <p className={`${font} mt-3 text-center text-[11px] leading-5 tracking-[0.06em] text-cyan-100/50`}>
+        up to 4 defenders. the host&apos;s browser runs the robots — keep that tab open and in front.
+      </p>
+      <label className={`${font} mt-7 self-start text-[10px] text-cyan-100/45`}>YOUR NAME</label>
+      <input className={`${field} mt-1.5`} value={p.name} maxLength={14} placeholder="DEFENDER" onChange={(e) => p.setName(e.target.value)} />
+      <button onClick={p.onHost} disabled={p.busy} className={`${font} mt-6 w-full bg-cyan-200 py-3 text-sm font-bold text-black disabled:opacity-40`}>
+        {p.busy ? "CONNECTING…" : "CREATE ROOM"}
+      </button>
+      <div className={`${font} my-5 text-[10px] text-cyan-100/30`}>— OR —</div>
+      <div className="flex w-full gap-2">
+        <input
+          className={field}
+          value={p.code}
+          placeholder="CODE"
+          autoCapitalize="characters"
+          onChange={(e) => p.setCode(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && p.onJoin()}
+        />
+        <button onClick={p.onJoin} disabled={p.busy || p.code.length !== 5} className={`${font} border border-amber-300/60 px-6 text-sm text-amber-200 disabled:opacity-40`}>
+          JOIN
+        </button>
+      </div>
+      {p.error && <p className={`${font} mt-5 text-center text-[11px] text-red-300`}>{p.error}</p>}
+      <button onClick={p.onBack} className={`${font} mt-8 border border-cyan-100/25 px-10 py-2 text-[12px] text-cyan-100/60`}>
+        BACK
+      </button>
+    </div>
+  );
+}
+
+function Lobby({ net, players, onStart, onLeave }: { net: TDNet; players: NetPlayer[]; onStart: () => void; onLeave: () => void }) {
+  return (
+    <div className="flex w-full max-w-sm flex-col items-center">
+      <div className={`${font} text-[11px] text-amber-300/70`}>INVITE CODE</div>
+      <div className={`${font} mt-3 select-all text-6xl font-bold text-cyan-50`} style={{ textShadow: "0 0 30px rgba(64,224,255,0.4)" }}>
+        {net.code}
+      </div>
+      <p className={`${font} mt-3 text-center text-[11px] tracking-[0.06em] text-cyan-100/50`}>
+        friends open Reactor Siege, press PLAY ONLINE and type the code.
+      </p>
+      <div className="mt-7 w-full border-y border-cyan-100/10 py-3">
+        {players.map((pl) => (
+          <div key={pl.id} className={`${font} flex justify-between py-1 text-sm`} style={{ color: `#${pl.color.toString(16).padStart(6, "0")}` }}>
+            <span>{pl.name}</span>
+            <span className="text-[10px] text-cyan-100/40">
+              {pl.id === 0 ? "HOST" : ""}
+              {pl.id === net.myId ? " (YOU)" : ""}
+            </span>
+          </div>
+        ))}
+      </div>
+      <p className={`${font} mt-4 text-center text-[10px] leading-5 tracking-[0.05em] text-cyan-100/40`}>
+        robots get tougher with every defender, and the loot grows with them — split evenly, whoever lands the kill.
+      </p>
+      {net.isHost ? (
+        <button onClick={onStart} className={`${font} mt-6 w-full bg-cyan-200 py-3 text-sm font-bold text-black`}>
+          START ({players.length}/4)
+        </button>
+      ) : (
+        <div className={`${font} mt-6 text-sm text-cyan-100/60`}>WAITING FOR THE HOST…</div>
+      )}
+      <button onClick={onLeave} className={`${font} mt-5 border border-red-300/30 px-10 py-2 text-[12px] text-red-200/70`}>
+        LEAVE
+      </button>
     </div>
   );
 }

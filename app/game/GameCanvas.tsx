@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { Engine, EngineCallbacks } from "./engine/Engine";
-import type { NetSession } from "./net/Net";
+import type { NetSession } from "../shared/net";
 
 interface Props {
   callbacksRef: React.RefObject<EngineCallbacks>;

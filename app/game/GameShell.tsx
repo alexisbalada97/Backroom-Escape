@@ -12,7 +12,7 @@ import {
 } from "react";
 import type { Engine, EngineCallbacks, GameState, HudState, MinimapState } from "./engine/Engine";
 import Minimap from "./Minimap";
-import { NetSession, normalizeCode, type NetPlayer } from "./net/Net";
+import { NetSession, normalizeCode, type NetPlayer } from "../shared/net";
 
 const GameCanvas = dynamic(() => import("./GameCanvas"), { ssr: false });
 

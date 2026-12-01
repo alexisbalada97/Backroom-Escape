@@ -4,7 +4,11 @@ import {
   BATON, BLASTER, SHOP_ORDER, SPRINT_SPEED, STRUCTURES, StructureKind, WALK_SPEED, WAVES,
   CORE_HP, PLAYER_HP, BUILD_TIME,
 } from "./config";
-import { World, Phase, toCell, cellX, cellZ, hitSphere, Enemy } from "./world";
+import { World, Phase, toCell, cellX, cellZ, hitSphere, Enemy, PlayerState, RESPAWN_POS, WorldEvent } from "./world";
+import type { NetSession } from "../../shared/net";
+import { MAX_PLAYERS } from "../../shared/net";
+import { RemoteAvatar } from "../../game/engine/avatar";
+import { TDMsg, TDPlayerSnap, Replica, encodeSnap, encodeEvent, decodeEvent } from "./netsync";
 import { buildArena, ArenaHandles, SHOP_POS, SHOP_RADIUS } from "./arena";
 import { RobotRenderer } from "./robots";
 import { StructureRenderer, Ghost } from "./structures";
@@ -33,6 +37,8 @@ export interface TDHud {
   enemiesLeft: number;
   boss: number | null;
   prompt: string | null;
+  /** online status, e.g. "ROOM K7QX2 · 3 SURVIVORS · 1 DOWN" — null solo */
+  net: string | null;
 }
 
 export interface TDStats {
@@ -54,6 +60,7 @@ const STEP = 1 / 60;
 const RADIUS = 0.35;
 const UP = new THREE.Vector3(0, 1, 0);
 const SNAP = Math.PI / 6;
+const NET_HZ = 15;
 
 export class DefenseEngine {
   state: TDState = "idle";
@@ -86,7 +93,6 @@ export class DefenseEngine {
   private fireHeld = false;
   private clickQueued = false;
   private mode: Mode = "weapon";
-  private inventory: Record<StructureKind, number> = { barricade: 0, turret: 0, tesla: 0, shield: 0 };
   private heat = 0;
   private overheatT = 0;
   private fireCd = 0;
@@ -121,6 +127,17 @@ export class DefenseEngine {
   private plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private unlockAt = -10000;
 
+  // --- online
+  private net: NetSession<TDMsg> | null;
+  private replica: Replica | null = null;
+  /** host: everyone's latest pose (mine included) */
+  private poses = new Map<number, TDPlayerSnap>();
+  /** host: events to ship in the next snapshot */
+  private outEvents: (string | number)[][] = [];
+  private avatars = new Map<number, RemoteAvatar>();
+  private netTimer = 0;
+  private dummySpot = new THREE.SpotLight();
+
   readonly touchOnly =
     typeof window !== "undefined" &&
     window.matchMedia?.("(pointer: coarse)").matches === true &&
@@ -130,7 +147,15 @@ export class DefenseEngine {
     private container: HTMLElement,
     private canvas: HTMLCanvasElement,
     private cb: TDCallbacks,
+    net: NetSession<TDMsg> | null = null,
   ) {
+    this.net = net && !net.closed ? net : null;
+    if (this.net) {
+      this.world.removePlayer(0);
+      this.world.player(this.myId);
+      if (!this.net.isHost) this.replica = new Replica();
+      this.net.onGame = (m, from) => this.onNet(m, from);
+    }
     const w = container.clientWidth, h = container.clientHeight;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
@@ -258,6 +283,19 @@ export class DefenseEngine {
   private toast(msg: string, secs = 3.2) {
     this.cb.onToast(msg);
     if (this.inVR) this.vr.hud.show(wrap(msg, 34), secs);
+  }
+
+  private get myId() {
+    return this.net?.myId ?? 0;
+  }
+
+  /** my own survivor record (on a guest, a replica whose position is mine) */
+  private get me(): PlayerState {
+    return this.world.player(this.myId);
+  }
+
+  private get isGuest() {
+    return this.replica !== null;
   }
 
   /* ------------------------------ pointer lock ------------------------------ */
@@ -432,19 +470,36 @@ export class DefenseEngine {
       if (this.inVR) this.updateVR(dt);
       else this.updateFlat(dt);
       this.updateWeapons(dt);
-      this.acc += dt;
-      let n = 0;
-      while (this.acc >= STEP && n < 4) {
-        w.step(STEP);
-        this.acc -= STEP;
-        n++;
-      }
-      if (n === 4) this.acc = 0;
-      this.consumeEvents();
-    } else if (this.state === "won" || this.state === "lost") {
-      w.step(dt);
-      this.consumeEvents();
     }
+    // robots ignore me while I'm still in the menu / after the run
+    this.me.present = this.state === "playing" || this.state === "paused";
+
+    if (this.replica) {
+      // guest: the host simulates; we glide our copy toward its snapshots
+      this.replica.interpolate(w, dt);
+      this.consumeEvents();
+    } else {
+      // Solo: the world pauses with you. Online host: it never does —
+      // your friends are still in there.
+      const simulate = this.net
+        ? this.state !== "won" && this.state !== "lost"
+        : this.state === "playing";
+      if (simulate) {
+        this.acc += dt;
+        let n = 0;
+        while (this.acc >= STEP && n < 4) {
+          w.step(STEP);
+          this.acc -= STEP;
+          n++;
+        }
+        if (n === 4) this.acc = 0;
+        this.consumeEvents();
+      } else if (this.state === "won" || this.state === "lost") {
+        w.step(dt);
+        this.consumeEvents();
+      }
+    }
+    this.netTick(dt);
 
     this.present(dt);
 
@@ -463,7 +518,7 @@ export class DefenseEngine {
   /* ------------------------------ movement ------------------------------ */
 
   private updateFlat(dt: number) {
-    const p = this.world.player;
+    const p = this.me;
     let ix = 0, iz = 0;
     if (p.alive) {
       if (this.keys.has("KeyW")) iz -= 1;
@@ -487,7 +542,7 @@ export class DefenseEngine {
   }
 
   private move(ix: number, iz: number, speed: number, yaw: number, dt: number) {
-    const p = this.world.player;
+    const p = this.me;
     if (ix || iz) {
       const len = Math.hypot(ix, iz);
       const nx = ix / Math.max(1, len), nz = iz / Math.max(1, len);
@@ -499,7 +554,7 @@ export class DefenseEngine {
   }
 
   private updateVR(dt: number) {
-    const p = this.world.player;
+    const p = this.me;
     const hands = this.vr.pollHands();
     const cl = this.camera.position;
     let sY = Math.sin(this.vrYaw), cY = Math.cos(this.vrYaw);
@@ -559,7 +614,7 @@ export class DefenseEngine {
     const speed = tip.distanceTo(this.tipPrev) / Math.max(dt, 1e-4);
     const vel = this.vB.subVectors(tip, this.tipPrev);
     this.tipPrev.copy(tip);
-    if (speed < BATON.swingSpeed || !this.world.player.alive) return;
+    if (speed < BATON.swingSpeed || !this.me.alive) return;
     for (const e of this.world.enemies) {
       if (!e.alive) continue;
       const hs = hitSphere(e);
@@ -569,7 +624,7 @@ export class DefenseEngine {
       if (this.elapsed - last < BATON.cooldown) continue;
       this.meleeHitAt.set(e.id, this.elapsed);
       const knock = vel.setY(0).normalize().multiplyScalar(BATON.knockback * 2);
-      this.world.damageEnemy(e, BATON.damage * Math.min(1.5, speed / 4), knock);
+      this.hitEnemy(e, BATON.damage * Math.min(1.5, speed / 4), knock);
       this.fx.burst(tip, 10, 0x80c0ff, 4, 0.3);
       this.audio.play("melee", tip);
       this.vr.pulse("left", 0.9, 70);
@@ -579,7 +634,7 @@ export class DefenseEngine {
   /* ------------------------------ weapons ------------------------------ */
 
   private updateWeapons(dt: number) {
-    const p = this.world.player;
+    const p = this.me;
     this.fireCd -= dt;
     this.meleeCd -= dt;
     this.hurtFlash = Math.max(0, this.hurtFlash - dt * 2);
@@ -608,8 +663,8 @@ export class DefenseEngine {
     const nearShop = this.nearShop;
     const hover = nearShop && p.alive ? this.shop.hover(origin, dir) : null;
     this.shop.setState({
-      scrap: this.world.scrap,
-      inventory: this.inventory,
+      scrap: Math.floor(this.me.scrap),
+      inventory: this.me.inventory,
       phase: this.world.phase,
       near: nearShop,
       hover,
@@ -658,7 +713,7 @@ export class DefenseEngine {
       : hover
         ? null
         : this.mode !== "weapon"
-          ? `${this.inVR ? "[TRIGGER]" : "[CLICK]"} PLACE ${STRUCTURES[this.mode].name} ×${this.inventory[this.mode]} · ${this.inVR ? "[B]" : "[X]"} CANCEL`
+          ? `${this.inVR ? "[TRIGGER]" : "[CLICK]"} PLACE ${STRUCTURES[this.mode].name} ×${this.me.inventory[this.mode]} · ${this.inVR ? "[B]" : "[X]"} CANCEL`
           : nearShop
             ? this.inVR ? "POINT AT THE TERMINAL + TRIGGER TO BUY" : "AIM AT THE TERMINAL AND CLICK — OR PRESS 1-4"
             : null;
@@ -677,9 +732,10 @@ export class DefenseEngine {
       }
     }
     this.fx.tracer(muzzle, end, "player");
+    this.shareShot(muzzle, end);
     this.audio.play("blaster", undefined, 0.6);
     if (hit) {
-      this.world.damageEnemy(hit.e, BLASTER.damage);
+      this.hitEnemy(hit.e, BLASTER.damage);
       this.audio.play("hit", end, 0.7);
     }
     this.heat += BLASTER.heatPerShot;
@@ -694,10 +750,10 @@ export class DefenseEngine {
   }
 
   private meleeFlat() {
-    if (this.state !== "playing" || this.meleeCd > 0 || !this.world.player.alive) return;
+    if (this.state !== "playing" || this.meleeCd > 0 || !this.me.alive) return;
     this.meleeCd = BATON.cooldown;
     this.swingT = 1;
-    const p = this.world.player.pos;
+    const p = this.me.pos;
     const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw);
     let any = false;
     for (const e of this.world.enemies) {
@@ -706,7 +762,7 @@ export class DefenseEngine {
       const d = Math.hypot(dx, dz);
       if (d > BATON.reach + e.def.radius || (e.def.air && e.pos.y > 2.6)) continue;
       if (d > 0.3 && (dx * fx + dz * fz) / d < 0.45) continue;
-      this.world.damageEnemy(e, BATON.damage, new THREE.Vector3(fx, 0, fz).multiplyScalar(BATON.knockback * 2));
+      this.hitEnemy(e, BATON.damage, new THREE.Vector3(fx, 0, fz).multiplyScalar(BATON.knockback * 2));
       this.fx.burst(new THREE.Vector3(e.pos.x, hitSphere(e).y, e.pos.z), 10, 0x80c0ff, 4, 0.3);
       any = true;
     }
@@ -716,45 +772,74 @@ export class DefenseEngine {
   /* ------------------------------ building ------------------------------ */
 
   private get nearShop() {
-    const p = this.world.player.pos;
+    const p = this.me.pos;
     return Math.hypot(p.x - SHOP_POS.x, p.z - SHOP_POS.z) < SHOP_RADIUS + 0.6;
   }
 
   private doShop(a: ShopAction) {
     if (this.state !== "playing") return;
     if (a.t === "wave") {
-      if (this.world.phase === "ready" || this.world.phase === "build") this.world.startWaves();
+      if (this.isGuest) this.net!.send({ t: "wave" });
+      else if (this.world.phase === "ready" || this.world.phase === "build") this.world.startWaves();
       return;
     }
     if (!this.nearShop) {
       this.toast("GO TO THE YELLOW TERMINAL TO BUY");
       return;
     }
-    if (!this.world.buy(a.kind)) {
-      this.audio.play("deny");
-      this.toast(`NOT ENOUGH SCRAP — ${STRUCTURES[a.kind].name} COSTS ${STRUCTURES[a.kind].cost}`);
+    if (this.me.scrap < STRUCTURES[a.kind].cost) {
+      this.bought(a.kind, false);
       return;
     }
-    this.inventory[a.kind]++;
+    if (this.isGuest) this.net!.send({ t: "buy", kind: a.kind }); // the host owns wallets
+    else this.bought(a.kind, this.world.buy(this.myId, a.kind));
+  }
+
+  /** feedback once a purchase is settled (locally, or by the host's answer) */
+  private bought(kind: StructureKind, ok: boolean) {
+    if (!ok) {
+      this.audio.play("deny");
+      this.toast(`NOT ENOUGH SCRAP — ${STRUCTURES[kind].name} COSTS ${STRUCTURES[kind].cost}`);
+      return;
+    }
     this.audio.play("buy");
     if (this.inVR) this.vr.pulse("right", 0.4, 40);
-    this.setMode(a.kind);
+    this.setMode(kind);
   }
 
   private placeAt(gx: number, gz: number, ok: boolean) {
     const kind = this.mode;
     if (kind === "weapon") return;
-    if (!ok || this.inventory[kind] <= 0) {
+    if (!ok || this.me.inventory[kind] <= 0) {
       this.audio.play("deny");
       return;
     }
-    const s = this.world.place(kind, gx, gz);
-    if (!s) return;
-    this.inventory[kind]--;
-    this.audio.play("place", s.pos);
-    this.fx.burst(s.pos.clone().setY(0.3), 12, 0xe8c040, 3, 0.4);
+    if (this.isGuest) {
+      // optimistic: show it now, the host's snapshot makes it real (or not)
+      this.net!.send({ t: "place", kind, gx, gz });
+      this.me.inventory[kind]--;
+      this.placed(kind, new THREE.Vector3(cellX(gx), 0, cellZ(gz)));
+      return;
+    }
+    const s = this.world.place(this.myId, kind, gx, gz);
+    if (s) this.placed(kind, s.pos);
+  }
+
+  private placed(kind: StructureKind, at: THREE.Vector3) {
+    this.audio.play("place", at);
+    this.fx.burst(at.clone().setY(0.3), 12, 0xe8c040, 3, 0.4);
     if (this.inVR) this.vr.pulse("right", 0.5, 40);
-    if (this.inventory[kind] <= 0) this.cycleMode(true);
+    if (this.me.inventory[kind] <= 0) this.cycleMode(true);
+  }
+
+  /** my blaster/baton hit a robot (guests tell the host; it owns the robot) */
+  private hitEnemy(e: Enemy, amount: number, knock?: THREE.Vector3) {
+    if (this.isGuest) {
+      e.flash = 1;
+      this.net!.send({ t: "dmg", id: e.id, a: Math.round(amount), kx: knock ? Math.round(knock.x * 10) / 10 : 0, kz: knock ? Math.round(knock.z * 10) / 10 : 0 });
+    } else {
+      this.world.damageEnemy(e, amount, knock);
+    }
   }
 
   private setMode(m: Mode) {
@@ -764,7 +849,7 @@ export class DefenseEngine {
 
   /** weapon → each owned defense → weapon */
   private cycleMode(fromEmpty = false) {
-    const owned = SHOP_ORDER.filter((k) => this.inventory[k] > 0);
+    const owned = SHOP_ORDER.filter((k) => this.me.inventory[k] > 0);
     if (owned.length === 0) {
       this.setMode("weapon");
       if (!fromEmpty) this.toast("NOTHING TO BUILD — BUY AT THE YELLOW TERMINAL");
@@ -779,63 +864,249 @@ export class DefenseEngine {
 
   private consumeEvents() {
     const w = this.world;
+    const host = this.net && !this.isGuest;
     for (const ev of w.events) {
-      switch (ev.t) {
-        case "tracer":
-          this.fx.tracer(ev.from, ev.to, ev.kind);
-          this.audio.play(ev.kind === "drone" ? "drone" : "turret", ev.from, 0.5);
-          break;
-        case "zap":
-          this.fx.zap(ev.points);
-          this.audio.play("zap", ev.points[0], 0.8);
-          break;
-        case "explode":
-          this.fx.explode(ev.at, ev.size);
-          this.audio.play(ev.size > 2 ? "bigExplode" : "explode", ev.at, 0.9);
-          break;
-        case "coreHit":
-          this.audio.play("coreHit", undefined, 0.5);
-          break;
-        case "shieldHit":
-          this.structures.shieldHit(ev.at);
-          this.fx.burst(ev.at, 3, 0x60ffb0, 2, 0.3);
-          break;
-        case "structureLost":
-          this.toast(`${STRUCTURES[ev.s.kind].name} DESTROYED`, 2);
-          break;
-        case "playerHit":
-          this.hurtFlash = 1;
-          this.audio.play("hurt", undefined, 0.7);
-          if (this.inVR) this.vr.pulse("both", 0.6, 120);
-          break;
-        case "playerDown":
-          this.audio.play("down");
-          this.toast("YOU'RE DOWN — REBOOTING AT THE CORE…", 4);
-          this.fireHeld = false;
-          break;
-        case "playerUp":
-          this.vrRecenter = 2;
-          this.toast("BACK ONLINE", 1.5);
-          break;
-        case "waveStart":
-          this.audio.play("waveStart");
-          this.toast(`WAVE ${ev.wave}/${WAVES.length}${ev.wave === WAVES.length ? " — THE TITAN IS COMING" : ""}`, 4);
-          break;
-        case "waveClear":
-          this.audio.play("waveClear");
-          if (ev.wave < WAVES.length) {
-            this.toast(`WAVE ${ev.wave} CLEARED · +${ev.bonus} SCRAP · ${BUILD_TIME}s TO BUILD`, 4);
-          }
-          break;
-        case "won":
-          this.finish("won");
-          break;
-        case "lost":
-          this.finish("lost");
-          break;
+      if (host) {
+        const enc = encodeEvent(ev);
+        if (enc) this.outEvents.push(enc);
       }
+      this.handleEvent(ev, -1);
     }
     w.events.length = 0;
+  }
+
+  private nameOf(id: number) {
+    return this.net?.nameOf(id) ?? "";
+  }
+
+  /** present one world event here (local world, or decoded from the host) */
+  private handleEvent(ev: WorldEvent, by: number) {
+    switch (ev.t) {
+      case "tracer":
+        if (ev.kind === "player" && by === this.myId) break; // drew my own already
+        this.fx.tracer(ev.from, ev.to, ev.kind);
+        this.audio.play(ev.kind === "drone" ? "drone" : ev.kind === "player" ? "blaster" : "turret", ev.from, 0.5);
+        break;
+      case "zap":
+        this.fx.zap(ev.points);
+        this.audio.play("zap", ev.points[0], 0.8);
+        break;
+      case "explode":
+        this.fx.explode(ev.at, ev.size);
+        this.audio.play(ev.size > 2 ? "bigExplode" : "explode", ev.at, 0.9);
+        break;
+      case "coreHit":
+        this.audio.play("coreHit", undefined, 0.5);
+        break;
+      case "shieldHit":
+        this.structures.shieldHit(ev.at);
+        this.fx.burst(ev.at, 3, 0x60ffb0, 2, 0.3);
+        break;
+      case "structureLost":
+        this.toast(`${STRUCTURES[ev.s.kind].name} DESTROYED`, 2);
+        break;
+      case "playerHit":
+        if (ev.id !== this.myId) break;
+        this.hurtFlash = 1;
+        this.audio.play("hurt", undefined, 0.7);
+        if (this.inVR) this.vr.pulse("both", 0.6, 120);
+        break;
+      case "playerDown":
+        if (ev.id !== this.myId) {
+          this.toast(`${this.nameOf(ev.id)} IS DOWN`, 2.5);
+          break;
+        }
+        this.audio.play("down");
+        this.toast("YOU'RE DOWN — REBOOTING AT THE CORE…", 4);
+        this.fireHeld = false;
+        break;
+      case "playerUp":
+        if (ev.id !== this.myId) break;
+        // the host's world moved my record; on a guest my position is mine to move
+        if (this.isGuest) this.me.pos.copy(RESPAWN_POS);
+        this.vrRecenter = 2;
+        this.toast("BACK ONLINE", 1.5);
+        break;
+      case "waveStart":
+        this.audio.play("waveStart");
+        this.toast(`WAVE ${ev.wave}/${WAVES.length}${ev.wave === WAVES.length ? " — THE TITAN IS COMING" : ""}`, 4);
+        break;
+      case "waveClear":
+        this.audio.play("waveClear");
+        if (ev.wave < WAVES.length) {
+          this.toast(`WAVE ${ev.wave} CLEARED · +${ev.bonus} SCRAP EACH · ${BUILD_TIME}s TO BUILD`, 4);
+        }
+        break;
+      case "won":
+        this.finish("won");
+        break;
+      case "lost":
+        this.finish("lost");
+        break;
+    }
+  }
+
+  /* ------------------------------ online ------------------------------ */
+
+  private onNet(m: TDMsg, from: number) {
+    if (this.disposed) return;
+    const w = this.world;
+    if (this.isGuest) {
+      if (m.t === "snap") {
+        this.replica!.apply(w, m.s, this.myId);
+        for (const a of m.s.ev) {
+          const d = decodeEvent(a);
+          if (d) this.handleEvent(d.ev, d.by);
+        }
+      } else if (m.t === "res") {
+        if (m.what === "buy") {
+          if (m.ok) {
+            // optimistic until the next snapshot confirms the wallet
+            this.me.inventory[m.kind]++;
+            this.me.scrap -= STRUCTURES[m.kind].cost;
+          }
+          this.bought(m.kind, m.ok);
+        }
+        else if (!m.ok) {
+          this.audio.play("deny");
+          this.toast("COULDN'T BUILD THERE");
+        }
+      }
+      return;
+    }
+    // ---- host
+    switch (m.t) {
+      case "p": {
+        const p = w.player(from);
+        p.pos.set(m.p.x, 0, m.p.z);
+        p.present = m.p.st === "playing" || m.p.st === "paused";
+        this.poses.set(from, { ...m.p, id: from });
+        break;
+      }
+      case "buy": {
+        const p = w.player(from);
+        const near = Math.hypot(p.pos.x - SHOP_POS.x, p.pos.z - SHOP_POS.z) < SHOP_RADIUS + 1.5;
+        this.net!.sendTo(from, { t: "res", what: "buy", kind: m.kind, ok: near && w.buy(from, m.kind) });
+        break;
+      }
+      case "place": {
+        const s = w.place(from, m.kind, m.gx, m.gz);
+        if (!s) this.net!.sendTo(from, { t: "res", what: "place", kind: m.kind, ok: false });
+        else this.audio.play("place", s.pos);
+        break;
+      }
+      case "wave":
+        if (w.phase === "ready" || w.phase === "build") w.startWaves();
+        break;
+      case "dmg": {
+        const e = w.enemyById(m.id);
+        if (e?.alive) {
+          const knock = m.kx || m.kz ? new THREE.Vector3(m.kx, 0, m.kz) : undefined;
+          w.damageEnemy(e, Math.min(120, Math.max(0, m.a)), knock);
+        }
+        break;
+      }
+      case "shot": {
+        const from3 = new THREE.Vector3(m.f[0], m.f[1], m.f[2]);
+        const to3 = new THREE.Vector3(m.to[0], m.to[1], m.to[2]);
+        this.handleEvent({ t: "tracer", from: from3, to: to3, kind: "player" }, from);
+        const enc = encodeEvent({ t: "tracer", from: from3, to: to3, kind: "player" }, from);
+        if (enc) this.outEvents.push(enc);
+        break;
+      }
+      case "left":
+        w.removePlayer(m.id);
+        this.poses.delete(m.id);
+        this.toast(`${this.nameOf(m.id)} LEFT`, 2.5);
+        break;
+    }
+  }
+
+  /** everyone else sees my bolts too */
+  private shareShot(from: THREE.Vector3, to: THREE.Vector3) {
+    if (!this.net) return;
+    const f = [r1(from.x), r1(from.y), r1(from.z)], t = [r1(to.x), r1(to.y), r1(to.z)];
+    if (this.isGuest) this.net.send({ t: "shot", f, to: t });
+    else {
+      const enc = encodeEvent({ t: "tracer", from, to, kind: "player" }, this.myId);
+      if (enc) this.outEvents.push(enc);
+    }
+  }
+
+  private myPose(): TDPlayerSnap {
+    const p = this.me;
+    const head = this.camera.getWorldPosition(this.vB);
+    this.blaster.getWorldDirection(this.vDir); // +z of the blaster = backwards
+    return {
+      id: this.myId,
+      x: r2(p.pos.x),
+      z: r2(p.pos.z),
+      hy: r2(this.inVR ? head.y : 1.7),
+      yaw: r2(this.yaw),
+      pitch: r2(this.pitch),
+      ty: r2(Math.atan2(this.vDir.x, this.vDir.z)),
+      tp: r2(Math.asin(Math.max(-1, Math.min(1, -this.vDir.y)))),
+      st: this.state,
+      vr: this.inVR ? 1 : 0,
+    };
+  }
+
+  private netTick(dt: number) {
+    const net = this.net;
+    if (!net || net.closed) return;
+    this.netTimer -= dt;
+    if (this.netTimer > 0) return;
+    this.netTimer = 1 / NET_HZ;
+    const mine = this.myPose();
+    if (this.isGuest) {
+      net.send({ t: "p", p: mine });
+    } else {
+      this.poses.set(this.myId, mine);
+      net.send({ t: "snap", s: encodeSnap(this.world, this.poses, this.outEvents) });
+      this.outEvents = [];
+    }
+  }
+
+  /** teammates as avatars (reusing the Backrooms survivor model) */
+  private updateAvatars(dt: number) {
+    if (!this.net) return;
+    const poses = this.isGuest ? this.replica!.poses : this.poses;
+    for (const [id, pose] of poses) {
+      if (id === this.myId) continue;
+      const pl = this.world.players.get(id);
+      if (!pl) continue;
+      let av = this.avatars.get(id);
+      if (!av) {
+        if (this.avatars.size >= MAX_PLAYERS - 1) continue;
+        av = new RemoteAvatar(this.nameOf(id), this.net.colorOf(id), this.dummySpot);
+        this.avatars.set(id, av);
+        this.scene.add(av.root);
+      }
+      av.apply({
+        id, x: pl.pos.x, z: pl.pos.z, y: 0, fl: 0, hy: pose.hy, yaw: pose.yaw, pitch: pose.pitch,
+        ty: pose.ty, tp: pose.tp, v: 0, f: 0, s: 0, r: 0, vr: pose.vr,
+        // down players vanish until they reboot
+        st: pl.alive ? pose.st : "dead",
+      });
+      av.update(dt, 0);
+    }
+    for (const [id, av] of this.avatars) {
+      if (!poses.has(id) || !this.world.players.has(id)) {
+        av.dispose();
+        this.avatars.delete(id);
+      }
+    }
+  }
+
+  private netStatus(): string | null {
+    const net = this.net;
+    if (!net) return null;
+    if (net.closed) return "OFFLINE";
+    let down = 0;
+    for (const p of this.world.players.values()) if (!p.alive) down++;
+    const parts = [`ROOM ${net.code}`, `${this.world.players.size} SURVIVOR${this.world.players.size === 1 ? "" : "S"}`];
+    if (down) parts.push(`${down} DOWN`);
+    return parts.join(" · ");
   }
 
   private finish(s: "won" | "lost") {
@@ -860,6 +1131,7 @@ export class DefenseEngine {
     const w = this.world;
     const camPos = this.camera.getWorldPosition(this.vB);
     this.robots.update(w.enemies, this.elapsed);
+    this.updateAvatars(dt);
     this.structures.sync(w.structures, dt, camPos, this.elapsed);
     this.fx.update(dt);
 
@@ -886,14 +1158,14 @@ export class DefenseEngine {
   }
 
   private pushHud() {
-    const w = this.world, p = w.player;
+    const w = this.world, p = this.me;
     const titan = w.enemies.find((e: Enemy) => e.alive && e.def.kind === "titan");
     const hud: TDHud = {
       wave: w.wave,
       totalWaves: WAVES.length,
       phase: w.phase,
       buildTimer: Math.ceil(w.buildTimer),
-      scrap: w.scrap,
+      scrap: Math.floor(p.scrap),
       core: w.coreHp / CORE_HP,
       hp: p.hp / PLAYER_HP,
       alive: p.alive,
@@ -901,7 +1173,8 @@ export class DefenseEngine {
       heat: this.heat,
       overheated: this.overheatT > 0,
       mode: this.mode,
-      inventory: { ...this.inventory },
+      inventory: { ...this.me.inventory },
+      net: this.netStatus(),
       nearShop: this.nearShop,
       enemiesLeft: w.aliveEnemies,
       boss: titan ? titan.hp / titan.maxHp : null,
@@ -913,9 +1186,9 @@ export class DefenseEngine {
       this.vr.hud.setStatus({
         lines: [
           { text: `WAVE ${Math.max(1, w.wave)}/${WAVES.length} · ${phase}`, bold: true },
-          { text: `SCRAP ${w.scrap}`, color: "#f0d070" },
+          { text: `SCRAP ${Math.floor(p.scrap)}`, color: "#f0d070" },
           { text: `CORE ${Math.round(hud.core * 100)}% · HP ${Math.round(hud.hp * 100)}%`, color: hud.hp < 0.35 ? "#ff8080" : undefined },
-          { text: this.mode === "weapon" ? `BLASTER${hud.overheated ? " — OVERHEAT" : ""}` : `BUILD ${STRUCTURES[this.mode].name} ×${this.inventory[this.mode]}`, color: "#a0e0ff" },
+          { text: this.mode === "weapon" ? `BLASTER${hud.overheated ? " — OVERHEAT" : ""}` : `BUILD ${STRUCTURES[this.mode].name} ×${this.me.inventory[this.mode]}`, color: "#a0e0ff" },
           ...(hud.boss !== null ? [{ text: `TITAN ${Math.round(hud.boss * 100)}%`, color: "#ff6060" }] : []),
         ],
         bar: hud.core,
@@ -929,6 +1202,8 @@ export class DefenseEngine {
   dispose() {
     this.disposed = true;
     this.renderer.setAnimationLoop(null);
+    if (this.net) this.net.onGame = null;
+    for (const av of this.avatars.values()) av.dispose();
     this.detach?.();
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.vr.dispose();
@@ -1003,3 +1278,6 @@ function wrap(text: string, width: number): string[] {
   if (line.trim()) out.push(line.trim());
   return out;
 }
+
+const r1 = (v: number) => Math.round(v * 10) / 10;
+const r2 = (v: number) => Math.round(v * 100) / 100;

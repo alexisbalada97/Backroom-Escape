@@ -2,13 +2,16 @@
 
 import { useEffect, useRef } from "react";
 import { DefenseEngine, TDCallbacks } from "./engine/DefenseEngine";
+import type { NetSession } from "../shared/net";
+import type { TDMsg } from "./engine/netsync";
 
 interface Props {
   callbacksRef: React.RefObject<TDCallbacks>;
   onReady: (engine: DefenseEngine) => void;
+  net?: NetSession<TDMsg> | null;
 }
 
-export default function DefenseCanvas({ callbacksRef, onReady }: Props) {
+export default function DefenseCanvas({ callbacksRef, onReady, net }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -24,7 +27,7 @@ export default function DefenseCanvas({ callbacksRef, onReady }: Props) {
         onHud: (h) => callbacksRef.current?.onHud(h),
         onToast: (m) => callbacksRef.current?.onToast(m),
         onStats: (s) => callbacksRef.current?.onStats(s),
-      });
+      }, net ?? null);
       if (process.env.NODE_ENV !== "production") {
         (window as unknown as Record<string, unknown>).__defense = engine;
       }

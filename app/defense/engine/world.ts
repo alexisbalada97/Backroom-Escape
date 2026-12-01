@@ -3,6 +3,7 @@ import {
   CELL, GRID, HALF, CORE_HP, START_SCRAP, BUILD_TIME, WAVE_BONUS_BASE, WAVE_BONUS_PER,
   ENEMIES, EnemyDef, EnemyKind, HP_SCALE_PER_WAVE, WAVES, STRUCTURES, StructureKind,
   TURRET, TESLA, SHIELD, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
+  teamScale,
 } from "./config";
 
 /**
@@ -63,9 +64,9 @@ export type WorldEvent =
   | { t: "shieldHit"; at: THREE.Vector3 }
   | { t: "structureHit"; s: Structure }
   | { t: "structureLost"; s: Structure }
-  | { t: "playerHit"; amount: number }
-  | { t: "playerDown" }
-  | { t: "playerUp" }
+  | { t: "playerHit"; id: number; amount: number }
+  | { t: "playerDown"; id: number }
+  | { t: "playerUp"; id: number }
   | { t: "reward"; amount: number; at: THREE.Vector3 }
   | { t: "waveStart"; wave: number }
   | { t: "waveClear"; wave: number; bonus: number }
@@ -96,6 +97,37 @@ const ROCKS: [number, number, number, number][] = [
 ];
 
 export const SHOP_CELL = { gx: 23, gz: 23 };
+export const RESPAWN_POS = new THREE.Vector3(3, 0, 6);
+
+/** One survivor. Online, the host's World holds everyone; positions come from each client. */
+export interface PlayerState {
+  id: number;
+  pos: THREE.Vector3;
+  hp: number;
+  alive: boolean;
+  respawnT: number;
+  lastHit: number;
+  /** in the run right now (not still in the menu) — robots ignore absent players */
+  present: boolean;
+  /** personal wallet; fractional because kill rewards are split */
+  scrap: number;
+  /** bought, carried, not yet placed */
+  inventory: Record<StructureKind, number>;
+}
+
+export function newPlayer(id: number): PlayerState {
+  return {
+    id,
+    pos: RESPAWN_POS.clone().add(new THREE.Vector3((id % 2) * 0.8, 0, Math.floor(id / 2) * 0.8)),
+    hp: PLAYER_HP,
+    alive: true,
+    respawnT: 0,
+    lastHit: -100,
+    present: true,
+    scrap: START_SCRAP,
+    inventory: { barricade: 0, turret: 0, tesla: 0, shield: 0 },
+  };
+}
 export const CORE_RADIUS = 1.7;
 
 export function cellX(gx: number) {
@@ -146,20 +178,13 @@ export class World {
   phase: Phase = "ready";
   wave = 0; // 1-based once started
   buildTimer = 0;
-  scrap = START_SCRAP;
   coreHp = CORE_HP;
   time = 0;
   kills = 0;
   scrapEarned = 0;
 
-  /** the single player (VR or desktop) */
-  player = {
-    pos: new THREE.Vector3(3, 0, 7),
-    hp: PLAYER_HP,
-    alive: true,
-    respawnT: 0,
-    lastHit: -100,
-  };
+  /** everyone in the run, by player id (solo: just 0) */
+  players = new Map<number, PlayerState>();
 
   /** pending spawns for the current wave */
   private spawnQueue: { kind: EnemyKind; at: number }[] = [];
@@ -170,6 +195,7 @@ export class World {
   private vA = new THREE.Vector3();
 
   constructor() {
+    this.players.set(0, newPlayer(0));
     for (const [x, z, w, d] of ROCKS) {
       for (let gx = x; gx < x + w; gx++) {
         for (let gz = z; gz < z + d; gz++) if (inside(gx, gz)) this.tiles[gz * GRID + gx] = ROCK;
@@ -212,8 +238,22 @@ export class World {
     return true;
   }
 
-  get canAfford() {
-    return (k: StructureKind) => this.scrap >= STRUCTURES[k].cost;
+  player(id: number): PlayerState {
+    let p = this.players.get(id);
+    if (!p) {
+      p = newPlayer(id);
+      this.players.set(id, p);
+    }
+    return p;
+  }
+
+  removePlayer(id: number) {
+    this.players.delete(id);
+  }
+
+  /** how many survivors the difficulty and the loot are sized for */
+  get headcount() {
+    return Math.max(1, this.players.size);
   }
 
   get aliveEnemies() {
@@ -266,19 +306,21 @@ export class World {
     if (this.phase === "ready" || this.phase === "build") this.beginWave();
   }
 
-  buy(kind: StructureKind): boolean {
+  /** spend from `who`'s wallet; the item goes into their bag */
+  buy(who: number, kind: StructureKind): boolean {
+    const p = this.player(who);
     const def = STRUCTURES[kind];
-    if (this.scrap < def.cost) return false;
-    this.scrap -= def.cost;
+    if (p.scrap < def.cost) return false;
+    p.scrap -= def.cost;
+    p.inventory[kind]++;
     return true;
   }
 
-  refund(kind: StructureKind) {
-    this.scrap += STRUCTURES[kind].cost;
-  }
-
-  place(kind: StructureKind, gx: number, gz: number): Structure | null {
-    if (!this.canPlace(gx, gz)) return null;
+  /** place one item from `who`'s bag */
+  place(who: number, kind: StructureKind, gx: number, gz: number): Structure | null {
+    const p = this.player(who);
+    if (p.inventory[kind] <= 0 || !this.canPlace(gx, gz)) return null;
+    p.inventory[kind]--;
     const def = STRUCTURES[kind];
     const s: Structure = {
       id: this.nextId++,
@@ -298,6 +340,19 @@ export class World {
     this.occ[gz * GRID + gx] = this.structures.length - 1;
     this.flowDirty = true;
     return s;
+  }
+
+  /** pay every survivor their share: the team total grows with headcount */
+  private payout(amount: number): number {
+    const each = (amount * teamScale(this.headcount)) / this.headcount;
+    for (const p of this.players.values()) p.scrap += each;
+    this.scrapEarned += each;
+    return each;
+  }
+
+  enemyById(id: number): Enemy | null {
+    for (const e of this.enemies) if (e.id === id) return e;
+    return null;
   }
 
   damageEnemy(e: Enemy, amount: number, knock?: THREE.Vector3) {
@@ -332,7 +387,7 @@ export class World {
       if (this.spawnQueue.length === 0 && !this.enemies.some((e) => e.alive)) this.clearWave();
     }
 
-    this.updatePlayer(dt);
+    this.updatePlayers(dt);
     this.updateEnemies(dt, false);
     this.updateStructures(dt);
     // drop the dead (keep arrays small; structures keep their slots via occ rebuild)
@@ -352,9 +407,8 @@ export class World {
   }
 
   private clearWave() {
-    const bonus = WAVE_BONUS_BASE + WAVE_BONUS_PER * this.wave;
-    this.scrap += bonus;
-    this.scrapEarned += bonus;
+    // what each survivor actually receives
+    const bonus = Math.round(this.payout(WAVE_BONUS_BASE + WAVE_BONUS_PER * this.wave));
     this.events.push({ t: "waveClear", wave: this.wave, bonus });
     if (this.wave >= WAVES.length) {
       this.phase = "won";
@@ -371,7 +425,7 @@ export class World {
     const gate = GATES[(this.gateRot++ * 2 + (Math.random() < 0.5 ? 0 : 1)) % GATES.length];
     const x = cellX(gate.gx) + (Math.random() - 0.5) * 0.8;
     const z = cellZ(gate.gz) + (Math.random() - 0.5) * 0.8;
-    const scale = 1 + HP_SCALE_PER_WAVE * (this.wave - 1);
+    const scale = (1 + HP_SCALE_PER_WAVE * (this.wave - 1)) * teamScale(this.headcount);
     const hp = def.hp * scale;
     this.enemies.push({
       id: this.nextId++,
@@ -392,8 +446,7 @@ export class World {
   private killEnemy(e: Enemy) {
     e.alive = false;
     this.kills++;
-    this.scrap += e.def.reward;
-    this.scrapEarned += e.def.reward;
+    this.payout(e.def.reward);
     const at = new THREE.Vector3(e.pos.x, hitSphere(e).y, e.pos.z);
     this.events.push({ t: "explode", at, size: e.def.radius });
     this.events.push({ t: "reward", amount: e.def.reward, at });
@@ -448,18 +501,24 @@ export class World {
     this.events.push({ t: "shieldHit", at });
   }
 
-  private hitPlayer(amount: number) {
-    const p = this.player;
+  private hitPlayer(p: PlayerState, amount: number) {
     if (!p.alive) return;
     p.hp -= amount;
     p.lastHit = this.time;
-    this.events.push({ t: "playerHit", amount });
+    this.events.push({ t: "playerHit", id: p.id, amount });
     if (p.hp <= 0) {
       p.alive = false;
       p.hp = 0;
       p.respawnT = RESPAWN_TIME;
-      this.events.push({ t: "playerDown" });
+      this.events.push({ t: "playerDown", id: p.id });
     }
+  }
+
+  /** replica worlds (online guests) take the host's structure list as-is */
+  setStructures(list: Structure[]) {
+    this.structures = list;
+    this.occ.fill(-1);
+    list.forEach((st, i) => (this.occ[st.gz * GRID + st.gx] = i));
   }
 
   private rebuildOcc() {
@@ -471,25 +530,25 @@ export class World {
 
   /* ------------------------------ player ------------------------------ */
 
-  private updatePlayer(dt: number) {
-    const p = this.player;
-    if (!p.alive) {
-      p.respawnT -= dt;
-      if (p.respawnT <= 0) {
-        p.alive = true;
-        p.hp = PLAYER_HP;
-        p.pos.set(3, 0, 6);
-        this.events.push({ t: "playerUp" });
+  private updatePlayers(dt: number) {
+    for (const p of this.players.values()) {
+      if (!p.alive) {
+        p.respawnT -= dt;
+        if (p.respawnT <= 0) {
+          p.alive = true;
+          p.hp = PLAYER_HP;
+          p.pos.copy(RESPAWN_POS);
+          this.events.push({ t: "playerUp", id: p.id });
+        }
+        continue;
       }
-      return;
+      if (this.time - p.lastHit > PLAYER_REGEN_DELAY) p.hp = Math.min(PLAYER_HP, p.hp + PLAYER_REGEN * dt);
     }
-    if (this.time - p.lastHit > PLAYER_REGEN_DELAY) p.hp = Math.min(PLAYER_HP, p.hp + PLAYER_REGEN * dt);
   }
 
   /* ------------------------------ robots ------------------------------ */
 
   private updateEnemies(dt: number, idle: boolean) {
-    const p = this.player;
     for (const e of this.enemies) {
       if (!e.alive) continue;
       e.flash = Math.max(0, e.flash - dt * 6);
@@ -501,7 +560,7 @@ export class World {
         continue;
       }
       if (e.def.air) this.updateDrone(e, dt);
-      else this.updateGround(e, dt, p);
+      else this.updateGround(e, dt);
     }
     this.separate(dt);
   }
@@ -536,23 +595,40 @@ export class World {
     }
   }
 
-  private updateGround(e: Enemy, dt: number, p: World["player"]) {
+  /** nearest survivor who is actually in the yard */
+  private nearestPlayer(x: number, z: number): { p: PlayerState | null; d: number } {
+    let best: PlayerState | null = null;
+    let bd = Infinity;
+    for (const p of this.players.values()) {
+      if (!p.alive || !p.present) continue;
+      const d = Math.hypot(p.pos.x - x, p.pos.z - z);
+      if (d < bd) {
+        bd = d;
+        best = p;
+      }
+    }
+    return { p: best, d: bd };
+  }
+
+  private updateGround(e: Enemy, dt: number) {
     const def = e.def;
     let tx = 0, tz = 0; // where to walk
     let attack: (() => void) | null = null;
     const toCore = Math.hypot(e.pos.x, e.pos.z);
 
-    // The player standing in the way gets hit (and crawlers go for them).
-    const pd = Math.hypot(p.pos.x - e.pos.x, p.pos.z - e.pos.z);
-    const playerAggro = p.alive && (pd < def.radius + 1.0 || (def.kind === "crawler" && pd < 6));
+    // A player standing in the way gets hit (and crawlers go for them).
+    const near = this.nearestPlayer(e.pos.x, e.pos.z);
+    const p = near.p;
+    const pd = near.d;
+    const playerAggro = p !== null && (pd < def.radius + 1.0 || (def.kind === "crawler" && pd < 6));
 
     if (toCore <= CORE_RADIUS + def.attackRange) {
       attack = () => this.hitCore(def.damage);
       tx = 0; tz = 0;
-    } else if (playerAggro && pd < def.radius + 1.0) {
-      attack = () => this.hitPlayer(def.damage);
+    } else if (playerAggro && p && pd < def.radius + 1.0) {
+      attack = () => this.hitPlayer(p, def.damage);
       tx = p.pos.x; tz = p.pos.z;
-    } else if (playerAggro) {
+    } else if (playerAggro && p) {
       tx = p.pos.x; tz = p.pos.z;
     } else {
       // follow the flow field downhill

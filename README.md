@@ -5,10 +5,12 @@ Opening the site shows a game picker. Each game has its own URL:
 | Route | Game |
 | --- | --- |
 | `/backrooms` | **Backrooms: Level 0** — first-person horror maze, VR + online co-op |
-| `/defense` | **Reactor Siege** — first-person tower defense, desktop + VR |
+| `/defense` | **Reactor Siege** — first-person tower defense, desktop + VR + online co-op |
 
 Shared WebXR plumbing (session, controllers, haptics, in-headset HUD)
-lives in `app/shared/vr.ts`; each game lives in its own folder
+lives in `app/shared/vr.ts`, and the WebRTC room/invite-code layer in
+`app/shared/net.ts` (rooms are per game: a Reactor Siege code never finds a
+Backrooms room); each game lives in its own folder
 (`app/game/` for Backrooms, `app/defense/` for Reactor Siege).
 
 ## Reactor Siege
@@ -45,6 +47,27 @@ wave 10. Kills pay 3–300 scrap; clearing a wave pays a bonus and gives
 | Q / X | A / B | Cycle build items / back to blaster |
 | 1–4 near the terminal | Point + trigger | Buy |
 | N | X | Start the next wave now |
+
+### Co-op (up to 4)
+
+**PLAY ONLINE → CREATE ROOM** gives a 5-character code; friends join with
+it and the host presses **START**. Desktop and VR players can mix.
+
+- **Personal wallets.** Each survivor buys and carries their own
+  defenses.
+- **Shared loot.** Every kill and wave bonus pays *everyone*, whoever (or
+  whichever turret) landed it — no fighting over kills, and the builder
+  earns as much as the shooter.
+- **Scaling.** Each extra survivor adds 60% robot HP and 60% to the team's
+  total loot, split evenly (2 players: each robot has 1.6× HP and each of
+  you gets 0.8× the solo reward). Simulated 1/2/4-player games end in
+  roughly the same place.
+- The host's browser runs the robots, structures, core and wallets, and
+  validates every purchase and placement; each client moves itself and
+  applies its own blaster/baton hits (no lag on your own shots — fine
+  between friends, not cheat-proof). Snapshots go out 15×/s.
+- Online, pausing doesn't stop the robots. The host must keep the tab open
+  and in front; if the host leaves, the room ends.
 
 Balance was tuned with headless full-game simulations of
 `app/defense/engine/world.ts`. Roughly: with no defenses the core falls
