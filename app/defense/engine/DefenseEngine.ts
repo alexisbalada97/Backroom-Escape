@@ -134,6 +134,8 @@ export class DefenseEngine {
   /** extra rotation for the defense being placed (VR: right stick up/down) */
   private placeTurn = 0;
   private turnArmed = true;
+  /** bolts that already whizzed past your head (play once each) */
+  private whizzed = new Set<number>();
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -1755,6 +1757,15 @@ export class DefenseEngine {
     this.robots.update(w.enemies, this.elapsed);
     this.robotFx(dt);
     this.projectiles.update(w.projectiles, w.pods, dt, this.elapsed);
+    // incoming bolts: a whoosh from their direction as they pass within 3 m of your head
+    for (const pr of w.projectiles) {
+      if (pr.kind !== "bolt" || pr.reflected || this.whizzed.has(pr.id)) continue;
+      if (pr.pos.distanceTo(camPos) < 3) {
+        this.whizzed.add(pr.id);
+        this.audio.play("whoosh", pr.pos, 1.6);
+      }
+    }
+    if (this.whizzed.size > 200) this.whizzed.clear();
     // overcharge cells: spinning, bobbing, impossible to miss
     let nc = 0;
     for (const c of w.cells) {
