@@ -43,6 +43,20 @@ export interface TDHud {
   holstered: { right: boolean; left: boolean };
   /** a placed defense picked up to be moved */
   carrying: StructureKind | null;
+  /** online: every survivor's scrap, to coordinate who buys what — null solo */
+  team: TeamEntry[] | null;
+}
+
+export interface TeamEntry {
+  id: number;
+  name: string;
+  /** CSS color of their name tag */
+  color: string;
+  scrap: number;
+  alive: boolean;
+  you: boolean;
+  /** what they're carrying to place: a picked-up defense, or bought items */
+  carrying: string | null;
 }
 
 export interface TDStats {
@@ -1303,6 +1317,27 @@ export class DefenseEngine {
     }
   }
 
+  /** the scoreboard: you first, then teammates by join order */
+  private teamList(): TeamEntry[] | null {
+    const net = this.net;
+    if (!net) return null;
+    const out: TeamEntry[] = [];
+    for (const p of this.world.players.values()) {
+      const bag = SHOP_ORDER.filter((k) => p.inventory[k] > 0).map((k) => `${STRUCTURES[k].name}×${p.inventory[k]}`);
+      out.push({
+        id: p.id,
+        name: net.nameOf(p.id),
+        color: `#${net.colorOf(p.id).toString(16).padStart(6, "0")}`,
+        scrap: Math.floor(p.scrap),
+        alive: p.alive,
+        you: p.id === this.myId,
+        carrying: p.carrying ? `MOVING ${STRUCTURES[p.carrying.kind].name}` : bag.length ? bag.join(" ") : null,
+      });
+    }
+    out.sort((a, b) => (a.you === b.you ? a.id - b.id : a.you ? -1 : 1));
+    return out;
+  }
+
   private netStatus(): string | null {
     const net = this.net;
     if (!net) return null;
@@ -1387,6 +1422,7 @@ export class DefenseEngine {
       enemiesLeft: w.aliveEnemies,
       boss: titan ? titan.hp / titan.maxHp : null,
       prompt: this.prompt,
+      team: this.teamList(),
     };
     this.cb.onHud(hud);
     if (this.inVR) {
@@ -1405,6 +1441,13 @@ export class DefenseEngine {
             color: "#a0e0ff",
           },
           ...(hud.boss !== null ? [{ text: `TITAN ${Math.round(hud.boss * 100)}%`, color: "#ff6060" }] : []),
+          // everyone's scrap on one line, in their colors' order
+          ...(hud.team && hud.team.length > 1
+            ? [{
+                text: hud.team.filter((t) => !t.you).map((t) => `${t.name.slice(0, 6)} ${t.scrap}${t.alive ? "" : "✝"}`).join("  "),
+                color: "#c8e8ff",
+              }]
+            : []),
         ],
         bar: hud.core,
         barColor: hud.core > 0.5 ? "#40e0ff" : hud.core > 0.25 ? "#f0c040" : "#ff4040",

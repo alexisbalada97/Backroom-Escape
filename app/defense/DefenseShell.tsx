@@ -3,7 +3,7 @@
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { DefenseEngine, TDCallbacks, TDHud, TDState, TDStats } from "./engine/DefenseEngine";
+import type { DefenseEngine, TDCallbacks, TDHud, TDState, TDStats, TeamEntry } from "./engine/DefenseEngine";
 import { SHOP_ORDER, STRUCTURES, WAVES } from "./engine/config";
 import { NetSession, normalizeCode, type NetPlayer } from "../shared/net";
 import type { TDMsg } from "./engine/netsync";
@@ -388,6 +388,8 @@ function Hud({ hud }: { hud: TDHud }) {
         </div>
       </div>
 
+      {hud.team && hud.team.length > 1 && <Scoreboard team={hud.team} />}
+
       <div className="absolute bottom-5 right-5 text-right text-[11px]">
         <div className="text-sm text-cyan-100">
           {hud.carrying
@@ -496,6 +498,32 @@ function Lobby({ net, players, onStart, onLeave }: { net: TDNet; players: NetPla
       <button onClick={onLeave} className={`${font} mt-5 border border-red-300/30 px-10 py-2 text-[12px] text-red-200/70`}>
         LEAVE
       </button>
+    </div>
+  );
+}
+
+/**
+ * Everyone's scrap, CoD-zombies style: a column of names in their colors,
+ * so the team can agree on who buys the next turret.
+ */
+function Scoreboard({ team }: { team: TeamEntry[] }) {
+  return (
+    <div className="absolute bottom-24 right-5 flex flex-col items-end gap-1">
+      {team.map((t) => (
+        <div
+          key={t.id}
+          className={`flex items-baseline gap-3 border-r-2 bg-black/45 py-1 pl-4 pr-3 ${t.alive ? "" : "opacity-50"}`}
+          style={{ borderColor: t.color }}
+        >
+          {t.carrying && <span className="text-[9px] text-cyan-100/45">{t.carrying}</span>}
+          <span className="text-[11px]" style={{ color: t.color }}>
+            {t.name}
+            {t.you ? " (YOU)" : ""}
+            {t.alive ? "" : " — DOWN"}
+          </span>
+          <span className={`min-w-[3.5rem] text-right font-bold text-amber-300 ${t.you ? "text-base" : "text-sm"}`}>{t.scrap}</span>
+        </div>
+      ))}
     </div>
   );
 }

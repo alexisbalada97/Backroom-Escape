@@ -62,7 +62,9 @@ In VR you need a free hand to grab, which is what the holsters are for.
 it and the host presses **START**. Desktop and VR players can mix.
 
 - **Personal wallets.** Each survivor buys and carries their own
-  defenses.
+  defenses. A CoD-zombies-style scoreboard (bottom right, and a line on
+  the VR wrist card) shows everyone's scrap, who's down, and what they're
+  carrying, so the team can agree on who buys what.
 - **Shared loot.** Every kill and wave bonus pays *everyone*, whoever (or
   whichever turret) landed it — no fighting over kills, and the builder
   earns as much as the shooter.
