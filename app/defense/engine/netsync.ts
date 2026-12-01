@@ -12,7 +12,7 @@ import { World, WorldEvent, Enemy, Structure, Phase, cellX, cellZ, facingAt } fr
  * owns robots, structures, the core, wallets and anything that costs scrap.
  */
 
-const KINDS: EnemyKind[] = ["crawler", "walker", "drone", "brute", "titan", "gunner", "bomber"];
+const KINDS: EnemyKind[] = ["crawler", "walker", "drone", "brute", "titan", "gunner", "bomber", "reaper", "reaperHalf", "warden", "sprocket", "colossus"];
 const PHASES: Phase[] = ["ready", "build", "wave", "won", "lost"];
 const TRACERS = ["turret", "drone", "player"] as const;
 
@@ -114,6 +114,12 @@ export function encodeEvent(e: WorldEvent, by = -1): (string | number)[] | null 
       return ["oc", e.id];
     case "parry":
       return ["py", e.id];
+    case "blocked":
+      return ["bk", r1(e.at.x), r1(e.at.y), r1(e.at.z)];
+    case "stolen":
+      return ["sn", e.id, e.amount];
+    case "recovered":
+      return ["rc", e.id, e.amount];
     case "stomp":
       return ["st", r1(e.at.x), r1(e.at.z)];
     case "won":
@@ -168,6 +174,12 @@ export function decodeEvent(a: (string | number)[]): { ev: WorldEvent; by: numbe
       return { ev: { t: "parry", id: a[1] as number }, by: -1 };
     case "st":
       return { ev: { t: "stomp", at: new THREE.Vector3(a[1] as number, 0.2, a[2] as number) }, by: -1 };
+    case "bk":
+      return { ev: { t: "blocked", at: v3(a, 1) }, by: -1 };
+    case "sn":
+      return { ev: { t: "stolen", id: a[1] as number, amount: a[2] as number }, by: -1 };
+    case "rc":
+      return { ev: { t: "recovered", id: a[1] as number, amount: a[2] as number }, by: -1 };
     case "won":
       return { ev: { t: "won" }, by: -1 };
     case "lost":
@@ -209,7 +221,7 @@ export function encodeSnap(w: World, poses: Map<number, TDPlayerSnap>, ev: (stri
   const pj: number[] = [];
   for (const p of w.projectiles) {
     if (!p.alive) continue;
-    pj.push(p.id, p.kind === "grenade" ? 1 : p.reflected ? 2 : 0, r2(p.pos.x), r2(p.pos.y), r2(p.pos.z), r2(p.vel.x), r2(p.vel.y), r2(p.vel.z));
+    pj.push(p.id, p.kind === "grenade" ? 1 : p.kind === "missile" ? 3 : p.reflected ? 2 : 0, r2(p.pos.x), r2(p.pos.y), r2(p.pos.z), r2(p.vel.x), r2(p.vel.y), r2(p.vel.z));
   }
   const pd: number[] = [];
   for (const p of w.pods) pd.push(p.id, r2(p.pos.x), r2(p.pos.z), r1(p.y));
@@ -332,7 +344,7 @@ export class Replica {
     w.projectiles = [];
     for (let i = 0; i < s.pj.length; i += 8) {
       w.projectiles.push({
-        id: s.pj[i], kind: s.pj[i + 1] === 1 ? "grenade" : "bolt", reflected: s.pj[i + 1] === 2,
+        id: s.pj[i], kind: s.pj[i + 1] === 1 ? "grenade" : s.pj[i + 1] === 3 ? "missile" : "bolt", reflected: s.pj[i + 1] === 2,
         pos: new THREE.Vector3(s.pj[i + 2], s.pj[i + 3], s.pj[i + 4]),
         vel: new THREE.Vector3(s.pj[i + 5], s.pj[i + 6], s.pj[i + 7]),
         life: 1, alive: true,
@@ -349,7 +361,7 @@ export class Replica {
   /** move replicated robots toward their latest snapshot */
   interpolate(w: World, dt: number) {
     for (const p of w.projectiles) {
-      if (p.kind === "grenade") p.vel.y -= 9.8 * dt;
+      if (p.kind === "grenade" || p.kind === "missile") p.vel.y -= 9.8 * dt;
       p.pos.addScaledVector(p.vel, dt);
     }
     for (const p of w.pods) p.y = Math.max(0, p.y - 20 * dt);

@@ -12,7 +12,7 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
  * matrix = robot root × pivot × animated rotation × offset.
  */
 
-type Anim = "none" | "legL" | "legR" | "armL" | "armR" | "aimR" | "head" | "rotor" | "legFL" | "legFR" | "legBL" | "legBR";
+type Anim = "none" | "legL" | "legR" | "armL" | "armR" | "aimR" | "head" | "rotor" | "legFL" | "legFR" | "legBL" | "legBR" | "wheel" | "crawlL" | "crawlR";
 
 interface PartDef {
   geo: THREE.BufferGeometry;
@@ -163,6 +163,140 @@ function gunnerParts(): PartDef[] {
   return parts;
 }
 
+/**
+ * REAPER: a tall, starved frame of rods and cables. Wedge head with one
+ * vertical amber slit, long blade-fingered hands. `half` = what's left
+ * crawling after you break it in two.
+ */
+function reaperParts(half: boolean): PartDef[] {
+  const frame = metal(0x8c8f93, 0.3);
+  const dark = metal(0x2a2c30, 0.45);
+  const slit = eyeMat(1.8, 0.75, 0.08);
+  const rod = (len: number, r = 0.035) => new THREE.CylinderGeometry(r, r * 0.8, len, 6);
+  // torso floats at y0: full height 1.45, crawling half lies near the ground
+  const y0 = half ? 0.32 : 1.45;
+  const tilt = half ? 0.5 : 0;
+  const torso: PartDef[] = [
+    // spine + ribcage of thin bars, a small dark power cell
+    { geo: rod(0.62, 0.045), mat: dark, pivot: [0, y0, half ? -0.15 : 0], offset: [0, 0, 0], anim: "none" },
+    ...[0.18, 0.06, -0.06].map((dy): PartDef => ({
+      geo: rbox(0.46 - Math.abs(dy) * 0.6, 0.045, 0.24, 0.02), mat: frame, pivot: [0, y0 + dy, half ? -0.15 + dy * tilt : 0], offset: [0, 0, 0.02], anim: "none", flash: true,
+    })),
+    { geo: new THREE.OctahedronGeometry(0.075), mat: slit, pivot: [0, y0 + 0.02, half ? -0.08 : 0.08], offset: [0, 0, 0], anim: "none" },
+    // wedge head: a four-sided spike lying forward, the slit down its face
+    { geo: new THREE.ConeGeometry(0.15, 0.42, 4).rotateX(Math.PI / 2).rotateZ(Math.PI / 4), mat: frame, pivot: [0, y0 + 0.42, half ? 0.12 : 0.02], offset: [0, 0, 0.08], anim: "head", flash: true },
+    { geo: rbox(0.025, 0.13, 0.02, 0.008), mat: slit, pivot: [0, y0 + 0.42, half ? 0.12 : 0.02], offset: [0, 0.0, 0.19], anim: "head" },
+  ];
+  const shX = 0.3;
+  const arm = (side: -1 | 1, anim: Anim): PartDef[] => {
+    const pv: [number, number, number] = [side * shX, y0 + 0.24, half ? -0.05 : 0];
+    return [
+      { geo: rod(0.5), mat: dark, pivot: pv, offset: [0, -0.25, 0], anim },
+      { geo: rod(0.5, 0.03), mat: frame, pivot: pv, offset: [0, -0.72, 0.02], anim, flash: true },
+      // three blade fingers
+      ...[-0.04, 0, 0.04].map((dx): PartDef => ({
+        geo: rbox(0.012, 0.3, 0.05, 0.005), mat: frame, pivot: pv, offset: [dx, -1.1, 0.04], anim,
+      })),
+    ];
+  };
+  const parts = [...torso, ...arm(-1, half ? "crawlL" : "armL"), ...arm(1, half ? "crawlR" : "armR")];
+  if (half) {
+    // torn cabling trailing from the waist
+    parts.push({ geo: rod(0.35, 0.02).rotateX(Math.PI / 2.4), mat: dark, pivot: [0.06, 0.2, -0.5], offset: [0, 0, 0], anim: "none" });
+    parts.push({ geo: rod(0.28, 0.015).rotateX(Math.PI / 2.2), mat: dark, pivot: [-0.07, 0.18, -0.48], offset: [0, 0, 0], anim: "none" });
+    return parts;
+  }
+  const leg = (side: -1 | 1, anim: Anim): PartDef[] => [
+    { geo: rbox(0.22, 0.06, 0.12, 0.02), mat: dark, pivot: [side * 0.13, 1.12, 0], offset: [0, 0, 0], anim: "none" },
+    { geo: rod(0.58), mat: frame, pivot: [side * 0.15, 1.1, 0], offset: [0, -0.29, 0], anim, flash: true },
+    { geo: rod(0.58, 0.03), mat: dark, pivot: [side * 0.15, 1.1, 0], offset: [0, -0.82, 0], anim, knee: 0.56 },
+    { geo: rbox(0.08, 0.04, 0.3, 0.015), mat: frame, pivot: [side * 0.15, 1.1, 0], offset: [0, -1.09, 0.08], anim, knee: 0.56 },
+  ];
+  return [...parts, ...leg(-1, "legL"), ...leg(1, "legR")];
+}
+
+/** WARDEN: heavy riot unit, hexagonal helm, one round eye, a big orange slab shield */
+function wardenParts(): PartDef[] {
+  const body = metal(0x3b4652, 0.4);
+  const plate = metal(0x1f252c, 0.5);
+  const parts = humanoid(1.08, body, plate, eyeMat(0.2, 0.9, 1.8), 1.3).filter((p) => p.anim !== "head");
+  // shield arm stays braced forward; only the right arm swings its baton
+  for (const p of parts) if (p.anim === "armL") p.anim = "none";
+  const s = 1.08, hy = 1.7 * s;
+  const eye = eyeMat(0.2, 0.9, 1.8);
+  parts.push(
+    { geo: new THREE.CylinderGeometry(0.2, 0.22, 0.32, 6), mat: plate, pivot: [0, hy, 0], offset: [0, 0.17, 0], anim: "head", flash: true },
+    { geo: new THREE.CylinderGeometry(0.07, 0.07, 0.04, 16).rotateX(Math.PI / 2), mat: eye, pivot: [0, hy, 0], offset: [0, 0.18, 0.2], anim: "head" },
+    { geo: new THREE.TorusGeometry(0.085, 0.015, 6, 16), mat: JOINT, pivot: [0, hy, 0], offset: [0, 0.18, 0.205], anim: "head" },
+    // the shield: hazard-orange slab with a dark view slot, held across the body
+    { geo: rbox(0.95, 1.25, 0.08, 0.05), mat: metal(0xe0701c, 0.5), pivot: [-0.1, 1.15, 0.5], offset: [0, 0, 0], anim: "none", flash: true },
+    { geo: rbox(0.5, 0.07, 0.1, 0.02), mat: JOINT, pivot: [-0.1, 1.55, 0.51], offset: [0, 0, 0], anim: "none" },
+    { geo: rbox(0.08, 1.0, 0.1, 0.02), mat: JOINT, pivot: [-0.48, 1.12, 0.51], offset: [0, 0, 0], anim: "none" },
+    { geo: rbox(0.08, 1.0, 0.1, 0.02), mat: JOINT, pivot: [0.28, 1.12, 0.51], offset: [0, 0, 0], anim: "none" },
+    // shock baton in the right hand
+    { geo: new THREE.CylinderGeometry(0.03, 0.03, 0.6, 8), mat: eyeMat(0.3, 1.0, 2.0), pivot: [(0.35 * 1.3 + 0.12) * s, 1.55 * s, 0], offset: [0, -1.05, 0.08], anim: "armR" },
+  );
+  return parts;
+}
+
+/** SPROCKET: knee-high thief on one fat wheel, dome head, a magnetic claw on a boom */
+function sprocketParts(): PartDef[] {
+  const paint = metal(0x2f8f6a, 0.35);
+  const eye = eyeMat(1.6, 1.4, 0.2);
+  return [
+    { geo: new THREE.TorusGeometry(0.2, 0.08, 8, 18).rotateY(Math.PI / 2), mat: JOINT, pivot: [0, 0.28, 0], offset: [0, 0, 0], anim: "wheel" },
+    { geo: new THREE.CylinderGeometry(0.06, 0.06, 0.22, 8).rotateZ(Math.PI / 2), mat: paint, pivot: [0, 0.28, 0], offset: [0, 0, 0], anim: "wheel" },
+    { geo: rbox(0.12, 0.3, 0.42, 0.04), mat: paint, pivot: [0, 0.34, 0], offset: [0, 0, 0], anim: "none", flash: true },
+    { geo: new THREE.SphereGeometry(0.2, 14, 10, 0, Math.PI * 2, 0, Math.PI / 2), mat: paint, pivot: [0, 0.55, 0], offset: [0, 0, 0], anim: "none", flash: true },
+    { geo: rbox(0.3, 0.05, 0.04, 0.015), mat: eye, pivot: [0, 0.62, 0.17], offset: [0, 0, 0], anim: "none" },
+    // boom + horseshoe magnet over its head
+    { geo: new THREE.CylinderGeometry(0.02, 0.02, 0.45, 6).rotateX(-0.6), mat: JOINT, pivot: [0, 0.7, -0.05], offset: [0, 0.18, 0.12], anim: "head" },
+    { geo: new THREE.TorusGeometry(0.09, 0.03, 6, 12, Math.PI), mat: metal(0xc8342a, 0.4), pivot: [0, 0.7, -0.05], offset: [0, 0.3, 0.3], anim: "head" },
+    // scrap sack strapped to the back (always there: it's a professional)
+    { geo: new THREE.IcosahedronGeometry(0.15, 0), mat: metal(0x8a7a52, 0.7), pivot: [0, 0.48, -0.26], offset: [0, 0, 0], anim: "none" },
+  ];
+}
+
+/** COLOSSUS: four-legged siege walker; a low armored hull with twin missile racks */
+function colossusParts(): PartDef[] {
+  const hull = metal(0x4a4e3c, 0.38);
+  const dark = metal(0x23251f, 0.5);
+  const glow = eyeMat(1.8, 0.35, 0.05);
+  const H = 3.1;
+  // each leg: a thigh angled out and up, a long shin stabbing down to the ground
+  const leg = (x: number, z: number, anim: Anim): PartDef[] => {
+    const sx = Math.sign(x), sz = Math.sign(z);
+    return [
+      { geo: rbox(1.7, 0.32, 0.36, 0.08), mat: hull, pivot: [x, H, z], offset: [sx * 0.8, 0.35, sz * 0.2], anim, flash: true },
+      { geo: rbox(0.3, 3.0, 0.3, 0.08), mat: dark, pivot: [x, H, z], offset: [sx * 1.6, -1.45, sz * 0.35], anim },
+      { geo: new THREE.CylinderGeometry(0.32, 0.4, 0.2, 8), mat: JOINT, pivot: [x, H, z], offset: [sx * 1.6, -2.98, sz * 0.35], anim },
+    ];
+  };
+  const rack = (x: number): PartDef[] => [
+    { geo: rbox(0.6, 0.6, 1.1, 0.06), mat: hull, pivot: [x, H + 0.95, -0.1], offset: [0, 0, 0], anim: "aimR", flash: true },
+    ...[-0.15, 0.15].flatMap((dx) => [-0.15, 0.15].map((dy): PartDef => ({
+      geo: new THREE.CylinderGeometry(0.08, 0.08, 0.06, 10).rotateX(Math.PI / 2), mat: glow, pivot: [x, H + 0.95, -0.1], offset: [dx, dy, 0.56], anim: "aimR",
+    }))),
+  ];
+  return [
+    { geo: rbox(2.4, 1.0, 2.8, 0.2), mat: hull, pivot: [0, H, 0], offset: [0, 0, 0], anim: "none", flash: true },
+    { geo: rbox(2.0, 0.35, 2.3, 0.1), mat: dark, pivot: [0, H - 0.6, 0], offset: [0, 0, 0], anim: "none" },
+    // sensor head: a low turret with a band of three lenses
+    { geo: rbox(1.1, 0.5, 1.0, 0.12), mat: dark, pivot: [0, H + 0.7, 0.9], offset: [0, 0, 0], anim: "head", flash: true },
+    ...[-0.3, 0, 0.3].map((dx): PartDef => ({
+      geo: new THREE.CylinderGeometry(0.09, 0.09, 0.05, 12).rotateX(Math.PI / 2), mat: glow, pivot: [0, H + 0.7, 0.9], offset: [dx, 0.02, 0.51], anim: "head",
+    })),
+    // reactor vents on the back
+    { geo: rbox(1.2, 0.12, 0.5, 0.04), mat: glow, pivot: [0, H + 0.52, -1.1], offset: [0, 0, 0], anim: "none" },
+    ...rack(-0.85),
+    ...rack(0.85),
+    ...leg(1.0, 1.0, "legFR"),
+    ...leg(-1.0, 1.0, "legFL"),
+    ...leg(1.0, -1.0, "legBR"),
+    ...leg(-1.0, -1.0, "legBL"),
+  ];
+}
+
 function buildKinds(): Record<EnemyKind, KindDef> {
   const crawlerBody = metal(0xc4a23a, 0.4);
   const crawlerShell = metal(0x2a2a2e, 0.35);
@@ -217,6 +351,11 @@ function buildKinds(): Record<EnemyKind, KindDef> {
     brute: { max: 16, parts: humanoid(1.35, metal(0xb06a30), metal(0x2c2a28, 0.55), eyeMat(1, 0.3, 0.05), 1.6) },
     gunner: { max: 30, parts: gunnerParts() },
     bomber: { max: 30, parts: bomberParts() },
+    reaper: { max: 20, parts: reaperParts(false) },
+    reaperHalf: { max: 20, parts: reaperParts(true) },
+    warden: { max: 12, parts: wardenParts() },
+    sprocket: { max: 12, parts: sprocketParts() },
+    colossus: { max: 2, parts: colossusParts() },
     titan: { max: 2, parts: humanoid(2.3, metal(0x3a3a44, 0.35), metal(0x8a1a1a, 0.4), eyeMat(1.6, 0.05, 0.05), 1.7) },
   };
 }
@@ -259,7 +398,7 @@ export class RobotRenderer {
   }
 
   update(enemies: Enemy[], time: number) {
-    const counts: Record<EnemyKind, number> = { crawler: 0, walker: 0, drone: 0, brute: 0, titan: 0, gunner: 0, bomber: 0 };
+    const counts: Record<EnemyKind, number> = { crawler: 0, walker: 0, drone: 0, brute: 0, titan: 0, gunner: 0, bomber: 0, reaper: 0, reaperHalf: 0, warden: 0, sprocket: 0, colossus: 0 };
     for (const e of enemies) {
       if (!e.alive) continue;
       const kind = e.def.kind;
@@ -272,7 +411,7 @@ export class RobotRenderer {
       const atk = e.attacking ? Math.max(0, e.attackCd / e.def.attackEvery) : 0;
       const lunge = e.attacking ? Math.sin((1 - atk) * Math.PI) * 0.12 : 0;
       this.q.setFromAxisAngle(this.v.set(0, 1, 0), e.yaw);
-      const bob = kind === "drone" ? 0 : Math.abs(Math.sin(e.phase)) * 0.04;
+      const bob = kind === "drone" || kind === "sprocket" ? 0 : Math.abs(Math.sin(e.phase)) * 0.04;
       this.root.compose(
         this.v.set(e.pos.x + Math.sin(e.yaw) * lunge, e.pos.y + bob, e.pos.z + Math.cos(e.yaw) * lunge),
         this.q,
@@ -299,6 +438,10 @@ export class RobotRenderer {
           case "aimR": rx = e.attacking ? -1.5 : swing * 0.7; break;
           case "head": ry = Math.sin(time * 1.3 + e.id) * 0.25; break;
           case "rotor": ry = time * 14; break;
+          case "wheel": rx = e.phase * 2.2; break;
+          // half a reaper dragging itself on its arms
+          case "crawlL": rx = -1.3 + Math.sin(e.phase) * 0.7; break;
+          case "crawlR": rx = -1.3 - Math.sin(e.phase) * 0.7; break;
           case "legFL": case "legBR": rz = Math.sin(e.phase * 1.6) * 0.45; break;
           case "legFR": case "legBL": rz = -Math.sin(e.phase * 1.6) * 0.45; break;
         }

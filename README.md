@@ -64,6 +64,10 @@ In VR you need a free hand to grab, which is what the holsters are for.
 | Bomber | Red crawler with a charge on its back; sprints at the nearest player or defense and blows up. |
 | Drop pods | Fall from the sky onto open ground anywhere, with a red ring that tightens before impact; the landing hurts what's under it and releases robots. |
 | Titan (wave 10) | Stomps every 9 s (shockwave) and calls pods onto the nearest player every 18 s. |
+| Reaper | Tall skeletal frame with blade hands. Break it and the top half keeps crawling at you. |
+| Warden | Riot unit with an orange slab shield: hits from within ±60° of its front deal 35 %. Flank it, or use tesla / grenades / mines, which ignore the shield. |
+| Sprocket | Fast one-wheeled thief. Grabs 15 % of the nearest player's scrap (max 60) and runs for a gate; kill it before it escapes to get the scrap back. |
+| Colossus (wave 9) | Four-legged siege walker. Lobs missiles at players, then defenses, then the core — an orange ring on the ground marks where each one lands. |
 
 | Defense | |
 | --- | --- |
