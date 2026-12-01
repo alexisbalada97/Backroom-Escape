@@ -89,6 +89,17 @@ and a hit buzzes the controller on the side it came from.
 During the build phase the HUD (and the VR message strip when a wave
 ends) shows what the next wave brings.
 
+### Comfort, fit and first run (VR)
+
+A **COMFORT & FIT** screen on the supply terminal's flank (point + trigger),
+saved per headset: snap/smooth turning, seated mode (lifts your view 45 cm
+so you stand as tall as a standing player — bolts aim at that head),
+left-handed (blaster and baton swap hands, holsters swap hips), holster
+height and grenade throw power. The first run in the headset walks you
+through buying, placing, starting a wave and fighting, one hint at a time
+(replayable from the same screen). If frames run long the game sheds
+embers and floodlight beams first, then puddles and halos.
+
 ### Co-op (up to 4)
 
 **PLAY ONLINE → CREATE ROOM** gives a 5-character code; friends join with

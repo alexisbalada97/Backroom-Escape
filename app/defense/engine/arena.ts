@@ -291,6 +291,7 @@ export function buildArena(scene: THREE.Scene, world: World): ArenaHandles {
   puddles.rotation.x = -Math.PI / 2;
   puddles.position.y = 0.008;
   puddles.receiveShadow = true;
+  puddles.name = "puddles";
   scene.add(puddles);
 
   // the world outside the wall: dark gravel so the horizon isn't a void
