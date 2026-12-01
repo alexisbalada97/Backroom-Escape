@@ -242,6 +242,10 @@ export default function DefenseShell() {
                     ["X", "start next wave"],
                     ["GRIP @ HIP", "holster / draw"],
                     ["GRIP @ HANDLE", "move a defense (free hand)"],
+                    ["Y + L-TRIGGER", "grenade: hold, swing, let go"],
+                    ["L-GRIP (free)", "hand shield — parries bolts"],
+                    ["R-STICK CLICK", "blaster ↔ scatter"],
+                    ["R-TRIGGER (free)", "repair beam on a defense"],
                   ]
                 : [
                     ["WASD", "move · shift to run"],
@@ -441,6 +445,7 @@ function Hud({ hud }: { hud: TDHud }) {
           <span className="text-sm text-cyan-200/50">/{hud.totalWaves}</span>
         </div>
         <div className={`mt-1.5 text-[10px] ${hud.phase === "wave" ? "text-red-300" : "text-amber-200/80"}`}>{phase}</div>
+        {hud.nextWave && <div className="mt-1 max-w-[22rem] text-[10px] text-red-200/75">NEXT: {hud.nextWave}</div>}
       </div>
 
       {/* reactor */}

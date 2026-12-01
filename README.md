@@ -56,6 +56,35 @@ side the robots are on. A moved defense keeps its damage (moving isn't a
 free repair) and you can't switch to anything else until it's set down.
 In VR you need a free hand to grab, which is what the holsters are for.
 
+### Threats and toys (VR-first)
+
+| Enemy | What it does |
+| --- | --- |
+| Gunner | Stops at 11 m and fires slow green bolts at players first, then defenses, then the core. Bolts hit up to your real head height — step aside or duck. |
+| Bomber | Red crawler with a charge on its back; sprints at the nearest player or defense and blows up. |
+| Drop pods | Fall from the sky onto open ground anywhere, with a red ring that tightens before impact; the landing hurts what's under it and releases robots. |
+| Titan (wave 10) | Stomps every 9 s (shockwave) and calls pods onto the nearest player every 18 s. |
+
+| Defense | |
+| --- | --- |
+| Sentry | Fast, but only turns ±90° from where it faces (arc painted on the floor). |
+| Railgun | Never turns: fires one piercing shot down its line (line painted on the floor). |
+| Mine | Robots walk over it; one big blast. |
+
+Defenses face the way you point when you place them (away from you,
+snapped to 45°).
+
+| Gadget (VR) | How |
+| --- | --- |
+| Grenades | Packs at the terminal. Y arms one in the left hand; hold the left trigger, swing, let go — thrown at your real hand speed. |
+| Hand shield | Left hand free + hold grip: blocks gunner bolts and sends them back at the robots. |
+| Scatter | Right stick click toggles the blaster to a close-range spread. |
+| Repair beam | Blaster holstered: point the right hand at a damaged defense and hold the trigger (costs scrap). |
+| Overcharge cells | Sometimes dropped by robots: walk over one for 10 s of faster fire with no heat. |
+
+During the build phase the HUD (and the VR message strip when a wave
+ends) shows what the next wave brings.
+
 ### Co-op (up to 4)
 
 **PLAY ONLINE → CREATE ROOM** gives a 5-character code; friends join with

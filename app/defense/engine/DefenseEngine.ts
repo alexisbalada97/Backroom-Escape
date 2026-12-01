@@ -43,6 +43,8 @@ export interface TDHud {
   prompt: string | null;
   /** online status, e.g. "ROOM K7QX2 · 3 SURVIVORS · 1 DOWN" — null solo */
   net: string | null;
+  /** next wave's composition (build phase only) */
+  nextWave: string | null;
   /** blaster / baton put away */
   holstered: { right: boolean; left: boolean };
   /** a placed defense picked up to be moved */
@@ -1480,7 +1482,10 @@ export class DefenseEngine {
         this.audio.play("waveClear");
         if (ev.wave < WAVES.length) this.cb.onBanner?.(`WAVE ${ev.wave} CLEARED`, `+${ev.bonus} SCRAP`, "good");
         if (ev.wave < WAVES.length) {
-          if (this.inVR) this.vr.hud.show([`WAVE ${ev.wave} CLEARED`, `+${ev.bonus} SCRAP EACH · ${BUILD_TIME}s TO BUILD`], 4);
+          if (this.inVR) {
+            const next = this.world.nextWaveSummary();
+            this.vr.hud.show([`WAVE ${ev.wave} CLEARED · +${ev.bonus} SCRAP`, ...(next ? ["NEXT:", ...wrap(next, 34)] : [])].slice(0, 6), 8);
+          }
           else this.cb.onToast(`${BUILD_TIME}s TO BUILD — [N] TO START EARLY`);
         }
         break;
@@ -1687,6 +1692,11 @@ export class DefenseEngine {
     return out;
   }
 
+  /** host/solo knows the wave table; guests compute it from the replicated wave number */
+  private nextWaveText() {
+    return this.world.nextWaveSummary();
+  }
+
   private netStatus(): string | null {
     const net = this.net;
     if (!net) return null;
@@ -1831,6 +1841,7 @@ export class DefenseEngine {
       boss: titan ? titan.hp / titan.maxHp : null,
       prompt: this.prompt,
       team: this.teamList(),
+      nextWave: this.nextWaveText(),
     };
     this.cb.onHud(hud);
     if (this.inVR) {
@@ -1850,6 +1861,7 @@ export class DefenseEngine {
             color: "#a0e0ff",
           },
           ...(hud.boss !== null ? [{ text: `TITAN ${Math.round(hud.boss * 100)}%`, color: "#ff6060" }] : []),
+          ...(hud.nextWave ? [{ text: `NEXT: ${hud.nextWave}`, color: "#ffb0a0" }] : []),
           // everyone's scrap on one line, in their colors' order
           ...(hud.team && hud.team.length > 1
             ? [{

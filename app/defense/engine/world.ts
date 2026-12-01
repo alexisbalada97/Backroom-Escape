@@ -316,6 +316,22 @@ export class World {
     this.players.delete(id);
   }
 
+  /** what the next wave brings, for planning during the build phase */
+  nextWaveSummary(): string | null {
+    const groups = WAVES[this.wave];
+    if (!groups || this.phase === "wave") return null;
+    const n = new Map<string, number>();
+    let pods = 0;
+    for (const g of groups) {
+      if (g.drop) pods += g.count;
+      const total = g.drop ? g.count * (g.per ?? 1) : g.count;
+      n.set(g.kind, (n.get(g.kind) ?? 0) + total);
+    }
+    const parts = [...n].map(([k, c]) => `${c} ${k.toUpperCase()}${c > 1 && k !== "titan" ? "S" : ""}`);
+    if (pods) parts.push(`${pods} POD${pods > 1 ? "S" : ""} FROM THE SKY`);
+    return parts.join(" · ");
+  }
+
   /** how many survivors the difficulty and the loot are sized for */
   get headcount() {
     return Math.max(1, this.players.size);
