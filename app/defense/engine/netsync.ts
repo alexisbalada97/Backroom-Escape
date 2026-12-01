@@ -114,6 +114,8 @@ export function encodeEvent(e: WorldEvent, by = -1): (string | number)[] | null 
       return ["oc", e.id];
     case "parry":
       return ["py", e.id];
+    case "stomp":
+      return ["st", r1(e.at.x), r1(e.at.z)];
     case "won":
       return ["won"];
     case "lost":
@@ -158,6 +160,8 @@ export function decodeEvent(a: (string | number)[]): { ev: WorldEvent; by: numbe
       return { ev: { t: "overcharge", id: a[1] as number }, by: -1 };
     case "py":
       return { ev: { t: "parry", id: a[1] as number }, by: -1 };
+    case "st":
+      return { ev: { t: "stomp", at: new THREE.Vector3(a[1] as number, 0.2, a[2] as number) }, by: -1 };
     case "won":
       return { ev: { t: "won" }, by: -1 };
     case "lost":

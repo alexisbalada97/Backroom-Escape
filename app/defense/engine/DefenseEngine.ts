@@ -1395,6 +1395,18 @@ export class DefenseEngine {
         this.toast("OVERCHARGED — RAPID FIRE, NO HEAT", 2.5);
         if (this.inVR) this.vr.pulse("both", 0.6, 150);
         break;
+      case "stomp": {
+        // a ring of dust racing outward + a ground shake you feel in both hands
+        for (let i = 0; i < 24; i++) {
+          const a = (i / 24) * Math.PI * 2;
+          this.fx.burst(new THREE.Vector3(ev.at.x + Math.sin(a) * 2, 0.2, ev.at.z + Math.cos(a) * 2), 2, 0x8a8478, 7, 0.7, 0.14);
+        }
+        this.fx.explode(ev.at, 1.2);
+        this.audio.play("bigExplode", ev.at, 1);
+        const d = ev.at.distanceTo(this.me.pos);
+        if (this.inVR && d < 20) this.vr.pulse("both", 1 - d / 20, 300);
+        break;
+      }
       case "parry":
         if (ev.id !== this.myId) break;
         this.audio.play("melee", undefined, 0.9);

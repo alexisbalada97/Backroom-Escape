@@ -76,6 +76,7 @@ export type WorldEvent =
   | { t: "podLand"; at: THREE.Vector3 }
   | { t: "overcharge"; id: number }
   | { t: "parry"; id: number }
+  | { t: "stomp"; at: THREE.Vector3 }
   | { t: "won" }
   | { t: "lost" };
 
@@ -711,6 +712,7 @@ export class World {
   private updateGround(e: Enemy, dt: number) {
     const def = e.def;
     if (def.kind === "bomber" && this.bomberRun(e, dt)) return;
+    if (def.kind === "titan") this.titanAbilities(e);
     if (def.kind === "gunner" && this.gunnerFire(e, dt)) {
       this.collide(e.pos, def.radius * 0.8);
       return;
@@ -1068,6 +1070,43 @@ export class World {
     e.attacking = false;
     this.collide(e.pos, e.def.radius * 0.8);
     return true;
+  }
+
+  /**
+   * The Titan isn't just a wall of HP: it stomps (a shockwave that wrecks
+   * nearby defenses and knocks players down a peg) and calls drop pods on
+   * whoever is closest.
+   */
+  private titanTimers = new Map<number, { stomp: number; call: number }>();
+  private titanAbilities(e: Enemy) {
+    let t = this.titanTimers.get(e.id);
+    if (!t) {
+      t = { stomp: this.time + 5, call: this.time + 9 };
+      this.titanTimers.set(e.id, t);
+    }
+    if (this.time >= t.stomp) {
+      t.stomp = this.time + 9;
+      const at = new THREE.Vector3(e.pos.x, 0.2, e.pos.z);
+      this.events.push({ t: "stomp", at });
+      for (const st of this.structures) {
+        if (st.alive && Math.hypot(st.pos.x - at.x, st.pos.z - at.z) < 5.5) this.hitStructure(st, 55);
+      }
+      for (const p of this.players.values()) {
+        if (p.alive && p.present && Math.hypot(p.pos.x - at.x, p.pos.z - at.z) < 5.5) this.hitPlayer(p, 20);
+      }
+    }
+    if (this.time >= t.call) {
+      t.call = this.time + 18;
+      const near = this.nearestPlayer(e.pos.x, e.pos.z).p;
+      const tx = near ? near.pos.x : e.pos.x * 0.5, tz = near ? near.pos.z : e.pos.z * 0.5;
+      for (let tries = 0; tries < 20; tries++) {
+        const x = tx + (Math.random() - 0.5) * 8, z = tz + (Math.random() - 0.5) * 8;
+        const c = toCell(x, z);
+        if (this.tile(c.gx, c.gz) !== EMPTY || Math.hypot(x, z) < 5) continue;
+        this.pods.push({ id: this.nextId++, pos: new THREE.Vector3(x, 0, z), y: POD.fallFrom, kind: "crawler", per: 2, alive: true });
+        break;
+      }
+    }
   }
 
   /** overcharge cells: walk over one to grab it */
