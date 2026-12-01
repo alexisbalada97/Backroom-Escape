@@ -171,6 +171,17 @@ function buildKinds(): Record<EnemyKind, KindDef> {
         { geo: rbox(0.12, 0.03, 1.5, 0.015), mat: drone, pivot: [0, 0.12, 0], offset: [0, 0, 0], anim: "rotor" },
         { geo: new THREE.SphereGeometry(0.11, 12, 8), mat: eyeMat(1.4, 0.06, 0.04), pivot: [0, -0.08, 0.3], offset: [0, 0, 0], anim: "none" },
         { geo: new THREE.CylinderGeometry(0.03, 0.03, 0.34, 6).rotateX(Math.PI / 2), mat: JOINT, pivot: [0, -0.2, 0.18], offset: [0, 0, 0], anim: "none" },
+        // red searchlight cone under each drone (additive, one draw call for all of them)
+        {
+          geo: new THREE.ConeGeometry(0.9, 3.3, 20, 1, true),
+          mat: new THREE.MeshBasicMaterial({
+            color: 0xff2a18, transparent: true, opacity: 0.09, blending: THREE.AdditiveBlending,
+            depthWrite: false, side: THREE.DoubleSide, fog: false,
+          }),
+          pivot: [0, -0.15, 0.1],
+          offset: [0, -1.65, 0],
+          anim: "none",
+        },
       ],
     },
     brute: { max: 16, parts: humanoid(1.35, metal(0xb06a30), metal(0x2c2a28, 0.55), eyeMat(1, 0.3, 0.05), 1.6) },
