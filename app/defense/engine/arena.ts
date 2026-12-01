@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { CELL, GRID, HALF } from "./config";
-import { World, ROCK, GATES, SHOP_CELL, CORE_RADIUS, cellX, cellZ } from "./world";
+import { World, ROCK, ROCKS, GATES, SHOP_CELL, CORE_RADIUS, cellX, cellZ } from "./world";
 
 /**
  * The yard around the reactor, at night: a concrete slab with a painted
@@ -149,6 +149,41 @@ function markingsTexture() {
   });
 }
 
+/** corrugated container side: vertical ribs, rust streaks, a stencil */
+function containerTexture() {
+  return canvasTex(512, (g, s) => {
+    g.fillStyle = "#c8c8c8";
+    g.fillRect(0, 0, s, s);
+    // ribs
+    for (let x = 0; x < s; x += 32) {
+      const gr = g.createLinearGradient(x, 0, x + 32, 0);
+      gr.addColorStop(0, "rgba(0,0,0,0.25)");
+      gr.addColorStop(0.5, "rgba(255,255,255,0.18)");
+      gr.addColorStop(1, "rgba(0,0,0,0.25)");
+      g.fillStyle = gr;
+      g.fillRect(x, 0, 32, s);
+    }
+    // top/bottom rails
+    g.fillStyle = "rgba(20,20,20,0.5)";
+    g.fillRect(0, 0, s, 18);
+    g.fillRect(0, s - 22, s, 22);
+    // rust streaks
+    for (let i = 0; i < 40; i++) {
+      const x = Math.random() * s, y = Math.random() * s * 0.6, l = 40 + Math.random() * 160;
+      const gr = g.createLinearGradient(0, y, 0, y + l);
+      gr.addColorStop(0, "rgba(110,50,20,0.55)");
+      gr.addColorStop(1, "rgba(110,50,20,0)");
+      g.fillStyle = gr;
+      g.fillRect(x, y, 3 + Math.random() * 6, l);
+    }
+    noise(g, s, 140, 60, 3000);
+    // stencil
+    g.fillStyle = "rgba(240,240,230,0.55)";
+    g.font = "bold 44px monospace";
+    g.fillText(`RX-${Math.floor(100 + Math.random() * 899)}`, 40, 110);
+  });
+}
+
 function wallTexture() {
   return canvasTex(256, (g, s) => {
     g.fillStyle = "#3b3f44";
@@ -167,16 +202,6 @@ function wallTexture() {
   });
 }
 
-function blockTexture() {
-  return canvasTex(256, (g, s) => {
-    g.fillStyle = "#6d6a64";
-    g.fillRect(0, 0, s, s);
-    noise(g, s, 104, 30, 4000);
-    g.strokeStyle = "rgba(0,0,0,0.3)";
-    g.lineWidth = 3;
-    g.strokeRect(4, 4, s - 8, s - 8);
-  });
-}
 
 export interface ArenaHandles {
   coreGlow: THREE.MeshStandardMaterial;
@@ -300,21 +325,33 @@ export function buildArena(scene: THREE.Scene, world: World): ArenaHandles {
   }
   void GATES;
 
-  // cover blocks (merged, one draw call)
-  const blockMat = new THREE.MeshStandardMaterial({ map: blockTexture(), roughness: 0.9 });
-  const blockGeos: THREE.BufferGeometry[] = [];
-  for (let gz = 0; gz < GRID; gz++) {
-    for (let gx = 0; gx < GRID; gx++) {
-      if (world.tile(gx, gz) !== ROCK) continue;
-      const h = 2.1 + ((gx * 7 + gz * 13) % 5) * 0.08;
-      const g = new THREE.BoxGeometry(CELL, h, CELL);
-      g.translate(cellX(gx), h / 2, cellZ(gz));
-      blockGeos.push(g);
-    }
-  }
-  const blocks = new THREE.Mesh(mergeGeometries(blockGeos), blockMat);
-  blocks.castShadow = blocks.receiveShadow = true;
-  scene.add(blocks);
+  // cover: stacks of shipping containers, one per obstacle cluster
+  const ribTex = containerTexture();
+  const palette = [0x8a3324, 0x2f5d7c, 0x3e6b3a, 0x9a7a2a, 0x5c5f66];
+  ROCKS.forEach(([x, z, w, d], i) => {
+    const sx = w * CELL, sz = d * CELL;
+    const h = 2.45;
+    const long = sx >= sz;
+    const tex = ribTex.clone();
+    tex.needsUpdate = true;
+    tex.repeat.set(Math.max(1, (long ? sx : sz) / 3), 1);
+    const mat = new THREE.MeshStandardMaterial({
+      color: palette[i % palette.length],
+      map: tex,
+      metalness: 0.45,
+      roughness: 0.6,
+    });
+    const box = new THREE.Mesh(new RoundedBoxGeometry(sx - 0.04, h, sz - 0.04, 2, 0.05), mat);
+    box.position.set(-HALF + (x + w / 2) * CELL, h / 2, -HALF + (z + d / 2) * CELL);
+    box.castShadow = box.receiveShadow = true;
+    scene.add(box);
+    // corner castings + a hazard band on top
+    const cap = new THREE.Mesh(new THREE.BoxGeometry(sx + 0.02, 0.08, sz + 0.02), new THREE.MeshStandardMaterial({ color: 0x1a1c20, metalness: 0.6, roughness: 0.5 }));
+    cap.position.set(box.position.x, h, box.position.z);
+    scene.add(cap);
+  });
+  void ROCK;
+  void world; // layout comes from ROCKS; kept for callers
 
   // floodlight masts in the corners — emissive heads only, the sun does the work
   const mastMat = new THREE.MeshStandardMaterial({ color: 0x2b2e33, metalness: 0.6, roughness: 0.5 });

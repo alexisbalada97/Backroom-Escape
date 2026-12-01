@@ -85,7 +85,7 @@ export const GATES: { gx: number; gz: number }[] = [
 ];
 
 /** fixed layout: cover blocks that shape three approaches (x, z, w, d in cells) */
-const ROCKS: [number, number, number, number][] = [
+export const ROCKS: [number, number, number, number][] = [
   // north approach: a staggered chicane
   [14, 7, 5, 1], [21, 7, 5, 1], [17, 11, 6, 1],
   // west approach
