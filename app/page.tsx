@@ -42,19 +42,34 @@ const GAMES: Game[] = [
     title: "REACTOR SIEGE",
     kicker: "TOWER DEFENSE · ACTION",
     blurb: "Ten waves of machines want the core. Spend scrap on turrets, tesla coils, shields and barricades — or fight them yourself.",
-    tags: ["VR", "DESKTOP"],
+    tags: ["VR", "ONLINE CO-OP 4", "DESKTOP"],
     accent: "#7fe8ff",
     art: (
-      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_50%_60%,#0f3a4a_0%,#081820_50%,#04070a_100%)]">
-        <div className="absolute bottom-[18%] left-1/2 h-[46%] w-5 -translate-x-1/2 bg-[#2f3b44]" />
-        <div className="absolute left-1/2 top-[22%] h-14 w-14 -translate-x-1/2 rounded-full bg-[#40e0ff] shadow-[0_0_50px_18px_rgba(64,224,255,0.5)]" />
-        <div className="absolute left-1/2 top-[18%] -ml-12 h-24 w-24 rounded-full border-2 border-[#9aa4ad]/60 [transform:rotateX(70deg)]" />
-        {[18, 30, 70, 82].map((x) => (
-          <div key={x} className="absolute bottom-[16%] h-6 w-3 bg-[#8c9299]" style={{ left: `${x}%` }}>
-            <div className="mx-auto mt-1 h-[3px] w-2 bg-red-500 shadow-[0_0_6px_2px_rgba(255,40,30,0.7)]" />
+      <div className="absolute inset-0 bg-[linear-gradient(to_bottom,#060b18_0%,#13203a_55%,#5a3020_78%,#0b0d10_78%)]">
+        {/* city skyline */}
+        {[[2, 30], [10, 46], [17, 26], [24, 52], [33, 36], [60, 40], [68, 56], [77, 30], [85, 48], [93, 34]].map(([x, h]) => (
+          <div key={x} className="absolute bottom-[22%] w-[7%] bg-[#07090d]" style={{ left: `${x}%`, height: `${h}%` }}>
+            <div className="absolute left-[25%] top-[20%] h-1 w-1 bg-amber-200/80" />
+            <div className="absolute left-[60%] top-[45%] h-1 w-1 bg-amber-200/60" />
           </div>
         ))}
-        <div className="absolute bottom-0 h-[16%] w-full bg-[#1c1f22]" />
+        {/* energy column + reactor */}
+        <div className="absolute bottom-[30%] left-1/2 top-0 w-2 -translate-x-1/2 bg-gradient-to-t from-[#8ff4ff] to-transparent shadow-[0_0_24px_8px_rgba(64,224,255,0.45)]" />
+        <div className="absolute bottom-[24%] left-1/2 h-[22%] w-4 -translate-x-1/2 bg-[#28323a]" />
+        <div className="absolute bottom-[40%] left-1/2 h-9 w-9 -translate-x-1/2 rounded-full bg-[#7ff0ff] shadow-[0_0_40px_14px_rgba(64,224,255,0.55)]" />
+        {/* shield dome */}
+        <div className="absolute bottom-[22%] left-1/2 h-[34%] w-[34%] -translate-x-1/2 rounded-t-full border-2 border-b-0 border-emerald-300/50 bg-emerald-300/5" />
+        {/* containers */}
+        <div className="absolute bottom-[22%] left-[6%] h-[12%] w-[22%] bg-[repeating-linear-gradient(90deg,#7a2e20_0,#7a2e20_6px,#5e2318_6px,#5e2318_9px)]" />
+        <div className="absolute bottom-[22%] right-[5%] h-[12%] w-[18%] bg-[repeating-linear-gradient(90deg,#2f5d7c_0,#2f5d7c_6px,#22465e_6px,#22465e_9px)]" />
+        {/* robots with red eyes */}
+        {[30, 38, 64, 71].map((x) => (
+          <div key={x} className="absolute bottom-[22%] h-[13%] w-[3%] bg-[#9aa1a8]" style={{ left: `${x}%` }}>
+            <div className="mx-auto mt-[20%] h-[3px] w-[70%] bg-red-500 shadow-[0_0_6px_2px_rgba(255,40,30,0.8)]" />
+          </div>
+        ))}
+        <div className="absolute bottom-0 h-[22%] w-full bg-[#1c2126]" />
+        <div className="absolute bottom-[10%] left-1/2 h-[3px] w-[36%] -translate-x-1/2 bg-[repeating-linear-gradient(90deg,#e8c040_0,#e8c040_10px,#111_10px,#111_20px)]" />
       </div>
     ),
   },

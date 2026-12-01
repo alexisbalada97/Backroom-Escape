@@ -330,11 +330,23 @@ export default function DefenseShell() {
           >
             {state === "won" ? "THE CORE HOLDS" : "CORE DESTROYED"}
           </h2>
+          <div className={`${font} mt-3 text-[11px] tracking-[0.4em] ${state === "won" ? "text-amber-200/80" : "text-red-200/60"}`}>
+            {state === "won" ? "THE MACHINES BROKE ON YOUR LINE" : "THE YARD IS THEIRS NOW"}
+          </div>
           {stats && (
-            <p className={`${font} mt-5 text-[13px] text-cyan-100/60`}>
-              {state === "won" ? `ALL ${WAVES.length} WAVES` : `FELL ON WAVE ${stats.wave}/${WAVES.length}`} · {stats.kills} MACHINES · {stats.scrap} SCRAP ·{" "}
-              {Math.floor(stats.seconds / 60)}:{(stats.seconds % 60).toString().padStart(2, "0")}
-            </p>
+            <div className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-4">
+              {[
+                ["WAVE", state === "won" ? `${WAVES.length}/${WAVES.length}` : `${stats.wave}/${WAVES.length}`],
+                ["MACHINES", `${stats.kills}`],
+                ["SCRAP EARNED", `${stats.scrap}`],
+                ["TIME", `${Math.floor(stats.seconds / 60)}:${(stats.seconds % 60).toString().padStart(2, "0")}`],
+              ].map(([label, value]) => (
+                <div key={label} className={`${font} min-w-[9rem] border border-cyan-200/15 bg-[#05101a]/70 px-5 py-3 text-center`}>
+                  <div className="text-[9px] text-cyan-200/55">{label}</div>
+                  <div className={`mt-1 text-2xl font-bold ${state === "won" ? "text-cyan-50" : "text-red-100"}`}>{value}</div>
+                </div>
+              ))}
+            </div>
           )}
           <div className="mt-9 flex flex-wrap justify-center gap-4">
             {net ? (
