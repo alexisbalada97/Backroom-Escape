@@ -63,7 +63,8 @@ export class ProjectileRenderer {
         this.bolts.setMatrixAt(nb++, this.m);
         if (trail) {
           const back = this.v.copy(p.vel).normalize().multiplyScalar(-0.9).add(p.pos);
-          this.fx.beam(back, p.pos, 0x50ff70, 0.07, 0.08);
+          // green = incoming; cyan = one you sent back
+          this.fx.beam(back, p.pos, p.reflected ? 0x60e0ff : 0x50ff70, 0.07, 0.08);
         }
       } else if (p.kind === "grenade" && nn < MAX_NADES) {
         this.m.makeTranslation(p.pos.x, p.pos.y, p.pos.z);

@@ -39,6 +39,8 @@ export interface TDPlayerSnap {
   cr?: [number, number] | null;
   /** grenades in the belt */
   gr?: number;
+  /** raised hand shield centre (guest → host) */
+  sh?: number[] | null;
 }
 
 export interface TDSnap {
@@ -109,6 +111,8 @@ export function encodeEvent(e: WorldEvent, by = -1): (string | number)[] | null 
       return ["wc", e.wave, e.bonus];
     case "overcharge":
       return ["oc", e.id];
+    case "parry":
+      return ["py", e.id];
     case "won":
       return ["won"];
     case "lost":
@@ -151,6 +155,8 @@ export function decodeEvent(a: (string | number)[]): { ev: WorldEvent; by: numbe
       return { ev: { t: "waveClear", wave: a[1] as number, bonus: a[2] as number }, by: -1 };
     case "oc":
       return { ev: { t: "overcharge", id: a[1] as number }, by: -1 };
+    case "py":
+      return { ev: { t: "parry", id: a[1] as number }, by: -1 };
     case "won":
       return { ev: { t: "won" }, by: -1 };
     case "lost":
@@ -192,7 +198,7 @@ export function encodeSnap(w: World, poses: Map<number, TDPlayerSnap>, ev: (stri
   const pj: number[] = [];
   for (const p of w.projectiles) {
     if (!p.alive) continue;
-    pj.push(p.id, p.kind === "bolt" ? 0 : 1, r2(p.pos.x), r2(p.pos.y), r2(p.pos.z), r2(p.vel.x), r2(p.vel.y), r2(p.vel.z));
+    pj.push(p.id, p.kind === "grenade" ? 1 : p.reflected ? 2 : 0, r2(p.pos.x), r2(p.pos.y), r2(p.pos.z), r2(p.vel.x), r2(p.vel.y), r2(p.vel.z));
   }
   const pd: number[] = [];
   for (const p of w.pods) pd.push(p.id, r2(p.pos.x), r2(p.pos.z), r1(p.y));
@@ -315,7 +321,7 @@ export class Replica {
     w.projectiles = [];
     for (let i = 0; i < s.pj.length; i += 8) {
       w.projectiles.push({
-        id: s.pj[i], kind: s.pj[i + 1] === 0 ? "bolt" : "grenade",
+        id: s.pj[i], kind: s.pj[i + 1] === 1 ? "grenade" : "bolt", reflected: s.pj[i + 1] === 2,
         pos: new THREE.Vector3(s.pj[i + 2], s.pj[i + 3], s.pj[i + 4]),
         vel: new THREE.Vector3(s.pj[i + 5], s.pj[i + 6], s.pj[i + 7]),
         life: 1, alive: true,

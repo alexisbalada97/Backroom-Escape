@@ -75,6 +75,7 @@ export type WorldEvent =
   | { t: "rail"; from: THREE.Vector3; to: THREE.Vector3 }
   | { t: "podLand"; at: THREE.Vector3 }
   | { t: "overcharge"; id: number }
+  | { t: "parry"; id: number }
   | { t: "won" }
   | { t: "lost" };
 
@@ -82,6 +83,8 @@ export type WorldEvent =
 export interface Projectile {
   id: number;
   kind: "bolt" | "grenade";
+  /** a bolt sent back by a hand shield: now it hurts robots, not people */
+  reflected?: boolean;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   life: number;
@@ -144,6 +147,8 @@ export interface PlayerState {
   grenades: number;
   /** eye height — VR players dodge bolts by ducking */
   headY: number;
+  /** hand shield centre while raised (VR left hand), else null */
+  shield: THREE.Vector3 | null;
 }
 
 export function newPlayer(id: number): PlayerState {
@@ -160,6 +165,7 @@ export function newPlayer(id: number): PlayerState {
     carrying: null,
     grenades: 1,
     headY: 1.7,
+    shield: null,
   };
 }
 export const CORE_RADIUS = 1.7;
@@ -1116,13 +1122,43 @@ export class World {
         }
         continue;
       }
-      // bolt: players (head + body), structures, rocks, floor
+      // bolt: hand shields first — a raised shield sends it back where it came from
       let hit = false;
+      if (!pr.reflected) {
+        for (const p of this.players.values()) {
+          if (!p.shield || !p.alive) continue;
+          if (pr.pos.distanceTo(p.shield) < 0.55) {
+            pr.reflected = true;
+            pr.vel.multiplyScalar(-1.4);
+            pr.pos.addScaledVector(pr.vel, dt * 2);
+            this.events.push({ t: "shieldHit", at: pr.pos.clone() });
+            this.events.push({ t: "parry", id: p.id });
+            break;
+          }
+        }
+      }
+      if (pr.reflected) {
+        for (const e of this.enemies) {
+          if (!e.alive) continue;
+          const hs = hitSphere(e);
+          if (Math.hypot(e.pos.x - pr.pos.x, hs.y - pr.pos.y, e.pos.z - pr.pos.z) < hs.r + BOLT.radius) {
+            this.damageEnemy(e, 45);
+            hit = true;
+            break;
+          }
+        }
+        if (hit || wall || pr.pos.y < 0.05 || pr.life <= 0) {
+          pr.alive = false;
+          this.events.push({ t: "hit", at: pr.pos.clone() });
+        }
+        continue;
+      }
+      // bolt: players (head + body), structures, rocks, floor
       for (const p of this.players.values()) {
         if (!p.alive || !p.present) continue;
         const top = Math.max(0.6, p.headY);
         const y = Math.max(0.2, Math.min(top, pr.pos.y));
-        if (Math.hypot(pr.pos.x - p.pos.x, pr.pos.y - y, pr.pos.z - p.pos.z) < 0.32 + BOLT.radius) {
+        if (Math.hypot(pr.pos.x - p.pos.x, pr.pos.y - y, pr.pos.z - p.pos.z) < 0.25 + BOLT.radius) {
           this.hitPlayer(p, ENEMIES.gunner.damage);
           hit = true;
           break;

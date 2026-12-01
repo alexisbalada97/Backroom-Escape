@@ -124,6 +124,8 @@ export class DefenseEngine {
   private overcharge = 0;
   private cellMesh: THREE.InstancedMesh;
   private cellMat = new THREE.Matrix4();
+  /** left-hand energy shield (VR): raised while the free left hand holds grip */
+  private handShield: THREE.Mesh;
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -252,6 +254,13 @@ export class DefenseEngine {
     this.cellMesh.frustumCulled = false;
     this.cellMesh.count = 0;
     this.scene.add(this.cellMesh);
+    this.handShield = new THREE.Mesh(
+      new THREE.CircleGeometry(0.34, 32),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(0.3, 1.4, 1.6), transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }),
+    );
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.34, 0.012, 6, 40), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.5, 2, 2.2), toneMapped: false }));
+    this.handShield.add(rim);
+    this.handShield.visible = false;
     this.post = new PostFX(this.renderer, this.scene, this.camera, w, h);
     this.arena.sun.castShadow = true;
     this.robots = new RobotRenderer(this.scene, true);
@@ -828,6 +837,21 @@ export class DefenseEngine {
 
     this.placeHolsters(dt);
     this.updateGrab(hands.right.gripDown, hands.left.gripDown);
+    // left hand free (baton holstered, no grenade) + grip held = energy shield
+    const lg = this.vr.grip("left");
+    const raise = !!lg && p.alive && this.holstered.left && !this.grenadeArmed && hands.left.grip && !this.grabTarget;
+    if (raise && lg) {
+      if (this.handShield.parent !== lg) {
+        lg.add(this.handShield);
+        this.handShield.position.set(0, 0.02, -0.16);
+        this.handShield.rotation.set(0, 0, 0);
+      }
+      this.handShield.visible = true;
+      p.shield = this.handShield.getWorldPosition(p.shield ?? new THREE.Vector3());
+    } else {
+      this.handShield.visible = false;
+      p.shield = null;
+    }
     if (!this.holstered.left) this.updateSwing(dt);
     this.renderer.toneMappingExposure = 1.1 * (p.alive ? 1 - this.hurtFlash * 0.35 : 0.25);
   }
@@ -1336,6 +1360,11 @@ export class DefenseEngine {
         this.toast("OVERCHARGED — RAPID FIRE, NO HEAT", 2.5);
         if (this.inVR) this.vr.pulse("both", 0.6, 150);
         break;
+      case "parry":
+        if (ev.id !== this.myId) break;
+        this.audio.play("melee", undefined, 0.9);
+        this.vr.pulse("left", 1, 90);
+        break;
       case "podLand": {
         this.fx.explode(ev.at, 1.6);
         this.audio.play("bigExplode", ev.at, 0.9);
@@ -1456,6 +1485,7 @@ export class DefenseEngine {
         p.pos.set(m.p.x, 0, m.p.z);
         p.present = m.p.st === "playing" || m.p.st === "paused";
         p.headY = m.p.hy || 1.7;
+        p.shield = m.p.sh ? new THREE.Vector3(m.p.sh[0], m.p.sh[1], m.p.sh[2]) : null;
         this.poses.set(from, { ...m.p, id: from });
         break;
       }
@@ -1535,6 +1565,7 @@ export class DefenseEngine {
       tp: r2(Math.asin(Math.max(-1, Math.min(1, -this.vDir.y)))),
       st: this.state,
       vr: this.inVR ? 1 : 0,
+      sh: p.shield ? [r2(p.shield.x), r2(p.shield.y), r2(p.shield.z)] : null,
     };
   }
 
