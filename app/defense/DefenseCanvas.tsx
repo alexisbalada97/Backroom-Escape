@@ -27,6 +27,7 @@ export default function DefenseCanvas({ callbacksRef, onReady, net }: Props) {
         onHud: (h) => callbacksRef.current?.onHud(h),
         onToast: (m) => callbacksRef.current?.onToast(m),
         onStats: (s) => callbacksRef.current?.onStats(s),
+        onHitMarker: (k) => callbacksRef.current?.onHitMarker?.(k),
       }, net ?? null);
       if (process.env.NODE_ENV !== "production") {
         (window as unknown as Record<string, unknown>).__defense = engine;

@@ -48,6 +48,16 @@ export default function DefenseShell() {
     onHud: (h) => setHud(h),
     onToast: (m) => setToast(m),
     onStats: (s) => setStats(s),
+    onHitMarker: (k) => {
+      // drive the marker straight on the DOM: 6 shots a second shouldn't re-render React
+      const el = document.getElementById("td-hitmarker");
+      if (!el) return;
+      el.dataset.kind = k;
+      el.style.opacity = "1";
+      el.style.transform = `translate(-50%, -50%) scale(${k === "kill" ? 1.35 : 1})`;
+      clearTimeout((el as HTMLElement & { _t?: number })._t);
+      (el as HTMLElement & { _t?: number })._t = window.setTimeout(() => (el.style.opacity = "0"), k === "kill" ? 220 : 110);
+    },
   });
 
   const onReady = useCallback((e: DefenseEngine) => {
@@ -369,6 +379,13 @@ function Hud({ hud }: { hud: TDHud }) {
   const panel = "border border-cyan-200/15 bg-[#05101a]/60 backdrop-blur-[2px]";
   return (
     <div className={`${font} pointer-events-none absolute inset-0 text-cyan-50`}>
+      {/* hit marker: four diagonal ticks, red on a kill */}
+      <div id="td-hitmarker" className="absolute left-1/2 top-1/2 h-8 w-8 opacity-0 transition-opacity duration-75 [&[data-kind=kill]_i]:bg-red-400" style={{ transform: "translate(-50%, -50%)" }}>
+        {[45, 135, 225, 315].map((r) => (
+          <i key={r} className="absolute left-1/2 top-1/2 block h-[2px] w-2.5 origin-left bg-white" style={{ transform: `rotate(${r}deg) translateX(8px)` }} />
+        ))}
+      </div>
+
       {/* crosshair: ring + ticks, warms up with blaster heat */}
       <div className="absolute left-1/2 top-1/2 h-7 w-7 -translate-x-1/2 -translate-y-1/2">
         <div className={`absolute inset-0 rounded-full border ${hot ? "border-orange-400/80" : "border-cyan-100/35"}`} />

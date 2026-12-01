@@ -73,6 +73,8 @@ export interface TDCallbacks {
   onHud: (h: TDHud) => void;
   onToast: (msg: string) => void;
   onStats: (s: TDStats) => void;
+  /** a blaster/baton hit landed ("kill" if it finished the robot) */
+  onHitMarker?: (kind: "hit" | "kill") => void;
 }
 
 const EYE = 1.7;
@@ -128,6 +130,8 @@ export class DefenseEngine {
   private meleeCd = 0;
   private swingT = 0;
   private hurtFlash = 0;
+  /** camera shake (flat mode only — never move a VR head) */
+  private shake = 0;
   private prompt: string | null = null;
 
   // --- view models
@@ -686,6 +690,13 @@ export class DefenseEngine {
     const down = !p.alive ? 0.9 : 0;
     this.camera.position.set(p.pos.x, EYE - down + Math.sin(this.elapsed * 9) * 0.015 * Math.min(1, Math.hypot(ix, iz)), p.pos.z);
     this.camera.rotation.set(this.pitch, this.yaw, !p.alive ? 0.5 : 0);
+    if (this.shake > 0.001) {
+      const k = this.shake * this.shake;
+      this.camera.position.x += (Math.random() - 0.5) * 0.14 * k;
+      this.camera.position.y += (Math.random() - 0.5) * 0.14 * k;
+      this.camera.rotation.z += (Math.random() - 0.5) * 0.05 * k;
+      this.shake = Math.max(0, this.shake - dt * 2.5);
+    }
     // melee swing animation
     this.swingT = Math.max(0, this.swingT - dt * 4);
     const sw = Math.sin(this.swingT * Math.PI);
@@ -1086,6 +1097,7 @@ export class DefenseEngine {
 
   /** my blaster/baton hit a robot (guests tell the host; it owns the robot) */
   private hitEnemy(e: Enemy, amount: number, knock?: THREE.Vector3) {
+    this.cb.onHitMarker?.(e.hp - amount <= 0 ? "kill" : "hit");
     if (this.isGuest) {
       e.flash = 1;
       this.net!.send({ t: "dmg", id: e.id, a: Math.round(amount), kx: knock ? Math.round(knock.x * 10) / 10 : 0, kz: knock ? Math.round(knock.z * 10) / 10 : 0 });
@@ -1151,8 +1163,11 @@ export class DefenseEngine {
         this.fx.zap(ev.points);
         this.audio.play("zap", ev.points[0], 0.8);
         break;
-      case "explode":
+      case "explode": {
         this.fx.explode(ev.at, ev.size);
+        const d = ev.at.distanceTo(this.me.pos);
+        if (d < 12) this.shake = Math.min(1, this.shake + (ev.size * 0.6 + 0.2) * (1 - d / 12));
+      }
         this.audio.play(ev.size > 2 ? "bigExplode" : "explode", ev.at, 0.9);
         break;
       case "coreHit":
@@ -1168,6 +1183,7 @@ export class DefenseEngine {
       case "playerHit":
         if (ev.id !== this.myId) break;
         this.hurtFlash = 1;
+        this.shake = Math.min(1, this.shake + 0.35);
         this.audio.play("hurt", undefined, 0.7);
         if (this.inVR) this.vr.pulse("both", 0.6, 120);
         break;
@@ -1421,6 +1437,7 @@ export class DefenseEngine {
     const w = this.world;
     const camPos = this.camera.getWorldPosition(this.vB);
     this.robots.update(w.enemies, this.elapsed);
+    this.robotFx(dt);
     this.updateAvatars(dt);
     this.structures.highlight(this.state === "playing" ? this.grabTarget?.id ?? null : null, this.elapsed);
     this.structures.sync(w.structures, dt, camPos, this.elapsed);
@@ -1454,6 +1471,39 @@ export class DefenseEngine {
     this.audio.setListener(camPos, this.yaw);
     this.audio.setCoreHealth(f);
     if (this.inVR) this.vr.hud.update(dt);
+  }
+
+  /** robot life signs: a red warp flash when one arrives, sparks + smoke when badly hurt */
+  private seenEnemies = new Set<number>();
+  private titanStep = 0;
+  private robotFx(dt: number) {
+    const live = new Set<number>();
+    for (const e of this.world.enemies) {
+      if (!e.alive) continue;
+      live.add(e.id);
+      const hs = hitSphere(e);
+      if (!this.seenEnemies.has(e.id)) {
+        this.seenEnemies.add(e.id);
+        const at = new THREE.Vector3(e.pos.x, hs.y, e.pos.z);
+        this.fx.burst(at, 14, 0xff3020, 3.5, 0.5, 0.06);
+        this.fx.beam(new THREE.Vector3(e.pos.x, 0, e.pos.z), new THREE.Vector3(e.pos.x, 6, e.pos.z), 0xff4030, 0.25 + e.def.radius * 0.3, 0.35);
+      }
+      if (e.def.kind === "titan" && !e.attacking) {
+        const step = Math.floor(e.phase / Math.PI);
+        if (step !== this.titanStep) {
+          this.titanStep = step;
+          const d = e.pos.distanceTo(this.me.pos);
+          if (d < 30) this.shake = Math.min(1, this.shake + 0.45 * (1 - d / 30));
+          this.fx.burst(new THREE.Vector3(e.pos.x, 0.1, e.pos.z), 10, 0x5a5650, 3, 0.8, 0.12);
+        }
+      }
+      const f = e.hp / e.maxHp;
+      if (f < 0.45 && Math.random() < dt * (f < 0.2 ? 9 : 4)) {
+        const at = new THREE.Vector3(e.pos.x + (Math.random() - 0.5) * e.def.radius, hs.y + hs.r * 0.4, e.pos.z + (Math.random() - 0.5) * e.def.radius);
+        this.fx.burst(at, 2, Math.random() < 0.5 ? 0xffc060 : 0x3a3c40, 1.6, 0.7, 0.05 + Math.random() * 0.05);
+      }
+    }
+    for (const id of this.seenEnemies) if (!live.has(id)) this.seenEnemies.delete(id);
   }
 
   private pushHud() {

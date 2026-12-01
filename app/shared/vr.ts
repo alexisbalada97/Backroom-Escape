@@ -418,10 +418,14 @@ export class VRHud {
     g.textBaseline = "middle";
     if (lines.length) {
       const h = Math.min(300, 40 + lines.length * 44);
-      g.fillStyle = "rgba(14,11,8,0.82)";
-      g.fillRect(40, 10, c.width - 80, h);
-      g.strokeStyle = "rgba(255,236,190,0.18)";
-      g.strokeRect(40, 10, c.width - 80, h);
+      panelPath(g, 40, 10, c.width - 80, h, 18);
+      g.fillStyle = "rgba(8,12,16,0.85)";
+      g.fill();
+      g.strokeStyle = "rgba(160,220,255,0.3)";
+      g.lineWidth = 2;
+      g.stroke();
+      g.fillStyle = "rgba(160,220,255,0.6)";
+      g.fillRect(c.width / 2 - 60, 10, 120, 3);
       g.fillStyle = "rgba(255,240,205,0.95)";
       g.font = "34px monospace";
       lines.slice(0, 6).forEach((l, i) => {
@@ -442,27 +446,45 @@ export class VRHud {
   private drawWrist(s: VRHudStatus) {
     const c = this.wristCanvas;
     const g = c.getContext("2d")!;
-    g.clearRect(0, 0, c.width, c.height);
-    g.fillStyle = "rgba(12,10,7,0.86)";
-    g.fillRect(0, 0, c.width, c.height);
-    g.strokeStyle = "rgba(255,236,190,0.25)";
+    const W = c.width, H = c.height;
+    g.clearRect(0, 0, W, H);
+    // panel with clipped corners and an accent edge
+    panelPath(g, 4, 4, W - 8, H - 8, 22);
+    g.fillStyle = "rgba(6,12,18,0.9)";
+    g.fill();
+    g.strokeStyle = "rgba(120,220,255,0.35)";
     g.lineWidth = 3;
-    g.strokeRect(2, 2, c.width - 4, c.height - 4);
+    g.stroke();
+    g.fillStyle = s.barColor ?? "#40e0ff";
+    g.fillRect(4, 26, 6, H - 52);
     g.textAlign = "left";
     g.textBaseline = "top";
-    let y = 18;
+    let y = 20;
     for (const l of s.lines.slice(0, 6)) {
       g.font = l.bold ? "bold 30px monospace" : "26px monospace";
-      g.fillStyle = l.color ?? (l.bold ? "#fff1c8" : "rgba(255,236,190,0.82)");
-      g.fillText(l.text, 22, y, c.width - 44);
+      g.shadowColor = l.color ?? "rgba(255,240,200,0.6)";
+      g.shadowBlur = l.bold ? 10 : 4;
+      g.fillStyle = l.color ?? (l.bold ? "#f4fbff" : "rgba(220,240,255,0.85)");
+      g.fillText(l.text, 28, y, W - 52);
       y += l.bold ? 46 : 38;
     }
+    g.shadowBlur = 0;
     if (s.bar !== undefined) {
-      const by = c.height - 34;
-      g.fillStyle = "rgba(255,255,255,0.12)";
-      g.fillRect(22, by, c.width - 44, 14);
-      g.fillStyle = s.barColor ?? "#f0dca8";
-      g.fillRect(22, by, (c.width - 44) * Math.max(0, Math.min(1, s.bar)), 14);
+      // segmented, glowing — same language as the desktop HUD
+      const segs = 24, by = H - 40, bw = W - 56, gap = 3;
+      const sw = (bw - gap * (segs - 1)) / segs;
+      const on = Math.round(Math.max(0, Math.min(1, s.bar)) * segs);
+      for (let i = 0; i < segs; i++) {
+        const x = 28 + i * (sw + gap);
+        g.fillStyle = i < on ? s.barColor ?? "#40e0ff" : "rgba(255,255,255,0.1)";
+        g.shadowColor = s.barColor ?? "#40e0ff";
+        g.shadowBlur = i < on ? 8 : 0;
+        g.beginPath();
+        g.moveTo(x + 4, by); g.lineTo(x + sw + 4, by); g.lineTo(x + sw, by + 16); g.lineTo(x, by + 16);
+        g.closePath();
+        g.fill();
+      }
+      g.shadowBlur = 0;
     }
     this.wristTex.needsUpdate = true;
   }
@@ -516,4 +538,18 @@ function buildLeftHand(): THREE.Group {
     if (o instanceof THREE.Mesh) o.castShadow = false;
   });
   return g;
+}
+
+/** rectangle with 45° clipped corners — the sci-fi panel shape */
+function panelPath(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, cut: number) {
+  g.beginPath();
+  g.moveTo(x + cut, y);
+  g.lineTo(x + w - cut, y);
+  g.lineTo(x + w, y + cut);
+  g.lineTo(x + w, y + h - cut);
+  g.lineTo(x + w - cut, y + h);
+  g.lineTo(x + cut, y + h);
+  g.lineTo(x, y + h - cut);
+  g.lineTo(x, y + cut);
+  g.closePath();
 }
