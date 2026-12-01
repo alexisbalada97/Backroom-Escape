@@ -35,7 +35,8 @@ export function bakeEnvironment(renderer: THREE.WebGLRenderer, scene: THREE.Scen
   ground.rotation.x = -Math.PI / 2;
   envScene.add(ground);
   const pmrem = new THREE.PMREMGenerator(renderer);
-  const rt = pmrem.fromScene(envScene, 0.02);
+  // far plane must reach the sky dome (r=180) and the city ring — the default 100 misses both
+  const rt = pmrem.fromScene(envScene, 0.02, 0.1, 400);
   scene.environment = rt.texture;
   scene.environmentIntensity = 0.55;
   pmrem.dispose();

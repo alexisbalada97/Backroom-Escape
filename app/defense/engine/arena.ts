@@ -251,6 +251,48 @@ export function buildArena(scene: THREE.Scene, world: World): ArenaHandles {
   decal.receiveShadow = true;
   scene.add(decal);
 
+  // rain puddles: a glossy layer only where the alpha map says so — they
+  // pick up the sky, the windows and the reactor column via the env map
+  const puddleAlpha = (() => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 1024;
+    const g = c.getContext("2d")!;
+    g.fillStyle = "#000";
+    g.fillRect(0, 0, 1024, 1024);
+    for (let i = 0; i < 26; i++) {
+      const x = Math.random() * 1024, y = Math.random() * 1024;
+      for (let k = 0; k < 6; k++) {
+        const r = 10 + Math.random() * 38;
+        const gr = g.createRadialGradient(x + (Math.random() - 0.5) * 50, y + (Math.random() - 0.5) * 30, 0, x, y, r);
+        gr.addColorStop(0, "rgba(255,255,255,0.9)");
+        gr.addColorStop(0.7, "rgba(255,255,255,0.6)");
+        gr.addColorStop(1, "rgba(255,255,255,0)");
+        g.fillStyle = gr;
+        g.fillRect(x - r - 30, y - r - 30, r * 2 + 60, r * 2 + 60);
+      }
+    }
+    return new THREE.CanvasTexture(c);
+  })();
+  const puddles = new THREE.Mesh(
+    new THREE.PlaneGeometry(GRID * CELL, GRID * CELL),
+    new THREE.MeshStandardMaterial({
+      color: 0x3a4250,
+      roughness: 0.05,
+      metalness: 0.6,
+      envMapIntensity: 3.2,
+      alphaMap: puddleAlpha,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1.5,
+    }),
+  );
+  puddles.rotation.x = -Math.PI / 2;
+  puddles.position.y = 0.008;
+  puddles.receiveShadow = true;
+  scene.add(puddles);
+
   // the world outside the wall: dark gravel so the horizon isn't a void
   const outside = new THREE.Mesh(
     new THREE.RingGeometry(HALF * 1.4, 160, 4, 1),
