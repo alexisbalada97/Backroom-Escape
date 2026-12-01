@@ -22,6 +22,8 @@ interface PartDef {
   anim: Anim;
   /** tinted white on hit */
   flash?: boolean;
+  /** below-the-knee parts: distance from the hip pivot down to the knee hinge */
+  knee?: number;
 }
 
 interface KindDef {
@@ -99,10 +101,10 @@ function humanoid(scale: number, body: THREE.Material, plate: THREE.Material, ey
   const leg = (side: -1 | 1, anim: Anim): PartDef[] => [
     // thigh (dark joint)
     { geo: rbox(0.17 * b * s, 0.48 * s, 0.19 * b * s, 0.05 * s), mat: JOINT, pivot: P(side * hipX, 0.86 * s, 0), offset: P(0, -0.24 * s, 0), anim },
-    // armored shin
-    { geo: rbox(0.22 * b * s, 0.46 * s, 0.26 * b * s, 0.06 * s), mat: body, pivot: P(side * hipX, 0.86 * s, 0), offset: P(0, -0.62 * s, 0.02 * s), anim, flash: true },
+    // armored shin (hinged at the knee)
+    { geo: rbox(0.22 * b * s, 0.46 * s, 0.26 * b * s, 0.06 * s), mat: body, pivot: P(side * hipX, 0.86 * s, 0), offset: P(0, -0.62 * s, 0.02 * s), anim, flash: true, knee: 0.44 * s },
     // foot
-    { geo: rbox(0.22 * b * s, 0.09 * s, 0.36 * b * s, 0.03 * s), mat: JOINT, pivot: P(side * hipX, 0.86 * s, 0), offset: P(0, -0.82 * s, 0.07 * s), anim },
+    { geo: rbox(0.22 * b * s, 0.09 * s, 0.36 * b * s, 0.03 * s), mat: JOINT, pivot: P(side * hipX, 0.86 * s, 0), offset: P(0, -0.82 * s, 0.07 * s), anim, knee: 0.44 * s },
   ];
   const arm = (side: -1 | 1, anim: Anim): PartDef[] => [
     // shoulder pad
@@ -259,7 +261,17 @@ export class RobotRenderer {
         this.e.set(rx, ry, rz, "YXZ");
         this.q.setFromEuler(this.e);
         this.m.compose(this.v.set(p.pivot[0], p.pivot[1], p.pivot[2]), this.q, this.one);
-        this.tmp.makeTranslation(p.offset[0], p.offset[1], p.offset[2]);
+        if (p.knee) {
+          // fold the shin back as the leg recovers forward
+          const side = p.anim === "legL" ? 1 : -1;
+          const bend = Math.max(0, side * Math.cos(e.phase)) * 0.95 * Math.min(1, e.def.speed / 2);
+          this.tmp.makeTranslation(0, -p.knee, 0);
+          this.m.multiply(this.tmp);
+          this.m.multiply(this.tmp.makeRotationX(-bend));
+          this.tmp.makeTranslation(p.offset[0], p.offset[1] + p.knee, p.offset[2]);
+        } else {
+          this.tmp.makeTranslation(p.offset[0], p.offset[1], p.offset[2]);
+        }
         this.m.multiply(this.tmp).premultiply(this.root);
         const mesh = K.meshes[pi];
         mesh.setMatrixAt(idx, this.m);
