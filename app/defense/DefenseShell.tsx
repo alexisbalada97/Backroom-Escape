@@ -269,13 +269,19 @@ export default function DefenseShell() {
           )}
 
           <div className="mt-9 flex flex-wrap items-center justify-center gap-4">
-            {!touchOnly && (
+            {/* VR-only game: without a headset, say so; keep a small flat preview for testing */}
+            {!vr && (
+              <div className={`${font} w-full text-center text-[12px] leading-6 text-amber-300/85`}>
+                REACTOR SIEGE IS A VR GAME — OPEN THIS PAGE IN THE META QUEST BROWSER
+              </div>
+            )}
+            {!touchOnly && !vr && (
               <button
                 onClick={play}
                 disabled={!booted}
-                className={`${font} bg-cyan-200 px-10 py-3 text-sm font-bold text-black transition hover:bg-white disabled:opacity-40`}
+                className={`${font} border border-cyan-100/25 px-6 py-2 text-[11px] text-cyan-100/60 transition hover:border-cyan-100/60 disabled:opacity-40`}
               >
-                {booted ? "DEFEND" : "LOADING…"}
+                {booted ? "FLAT PREVIEW (TESTING)" : "LOADING…"}
               </button>
             )}
             {vr && (
