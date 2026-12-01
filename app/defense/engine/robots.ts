@@ -12,7 +12,7 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
  * matrix = robot root × pivot × animated rotation × offset.
  */
 
-type Anim = "none" | "legL" | "legR" | "armL" | "armR" | "head" | "rotor" | "legFL" | "legFR" | "legBL" | "legBR";
+type Anim = "none" | "legL" | "legR" | "armL" | "armR" | "aimR" | "head" | "rotor" | "legFL" | "legFR" | "legBL" | "legBR";
 
 interface PartDef {
   geo: THREE.BufferGeometry;
@@ -133,6 +133,18 @@ function humanoid(scale: number, body: THREE.Material, plate: THREE.Material, ey
   ];
 }
 
+/** a walker chassis in olive with an arm cannon it raises to aim */
+function gunnerParts(): PartDef[] {
+  const parts = humanoid(1, metal(0x5d6b3e), metal(0x2c3326, 0.5), eyeMat(0.3, 1.4, 0.3), 1);
+  for (const p of parts) if (p.anim === "armR") p.anim = "aimR";
+  const shX = (0.35 + 0.12);
+  parts.push(
+    { geo: new THREE.CylinderGeometry(0.085, 0.1, 0.5, 12), mat: JOINT, pivot: [shX, 1.55, 0], offset: [0, -0.86, 0.03], anim: "aimR" },
+    { geo: new THREE.TorusGeometry(0.075, 0.02, 6, 14).rotateX(Math.PI / 2), mat: eyeMat(0.3, 1.6, 0.3), pivot: [shX, 1.55, 0], offset: [0, -1.12, 0.03], anim: "aimR" },
+  );
+  return parts;
+}
+
 function buildKinds(): Record<EnemyKind, KindDef> {
   const crawlerBody = metal(0xc4a23a, 0.4);
   const crawlerShell = metal(0x2a2a2e, 0.35);
@@ -185,6 +197,7 @@ function buildKinds(): Record<EnemyKind, KindDef> {
       ],
     },
     brute: { max: 16, parts: humanoid(1.35, metal(0xb06a30), metal(0x2c2a28, 0.55), eyeMat(1, 0.3, 0.05), 1.6) },
+    gunner: { max: 30, parts: gunnerParts() },
     titan: { max: 2, parts: humanoid(2.3, metal(0x3a3a44, 0.35), metal(0x8a1a1a, 0.4), eyeMat(1.6, 0.05, 0.05), 1.7) },
   };
 }
@@ -227,7 +240,7 @@ export class RobotRenderer {
   }
 
   update(enemies: Enemy[], time: number) {
-    const counts: Record<EnemyKind, number> = { crawler: 0, walker: 0, drone: 0, brute: 0, titan: 0 };
+    const counts: Record<EnemyKind, number> = { crawler: 0, walker: 0, drone: 0, brute: 0, titan: 0, gunner: 0 };
     for (const e of enemies) {
       if (!e.alive) continue;
       const kind = e.def.kind;
@@ -264,6 +277,7 @@ export class RobotRenderer {
               rx = -1.9 + Math.sin(((1 - atk) + side) * Math.PI * 2) * 0.9;
             } else rx = (p.anim === "armL" ? -swing : swing) * 0.7;
             break;
+          case "aimR": rx = e.attacking ? -1.5 : swing * 0.7; break;
           case "head": ry = Math.sin(time * 1.3 + e.id) * 0.25; break;
           case "rotor": ry = time * 14; break;
           case "legFL": case "legBR": rz = Math.sin(e.phase * 1.6) * 0.45; break;

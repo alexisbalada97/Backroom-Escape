@@ -2,7 +2,7 @@ import * as THREE from "three";
 import {
   CELL, GRID, HALF, CORE_HP, START_SCRAP, BUILD_TIME, WAVE_BONUS_BASE, WAVE_BONUS_PER,
   ENEMIES, EnemyDef, EnemyKind, HP_SCALE_PER_WAVE, WAVES, STRUCTURES, StructureKind,
-  TURRET, TESLA, SHIELD, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
+  TURRET, TESLA, SHIELD, SENTRY, RAILGUN, MINE, GRENADE, BOLT, POD, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
   teamScale,
 } from "./config";
 
@@ -72,8 +72,30 @@ export type WorldEvent =
   | { t: "reward"; amount: number; at: THREE.Vector3 }
   | { t: "waveStart"; wave: number }
   | { t: "waveClear"; wave: number; bonus: number }
+  | { t: "rail"; from: THREE.Vector3; to: THREE.Vector3 }
+  | { t: "podLand"; at: THREE.Vector3 }
   | { t: "won" }
   | { t: "lost" };
+
+/** something flying: a gunner's bolt (hurts players/structures) or a player's grenade */
+export interface Projectile {
+  id: number;
+  kind: "bolt" | "grenade";
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  life: number;
+  alive: boolean;
+}
+
+/** a drop pod falling out of the sky with robots inside */
+export interface Pod {
+  id: number;
+  pos: THREE.Vector3; // landing point (x, 0, z); y = current altitude
+  y: number;
+  kind: EnemyKind;
+  per: number;
+  alive: boolean;
+}
 
 export const GATES: { gx: number; gz: number }[] = [
   { gx: 19, gz: 0 },
@@ -117,6 +139,10 @@ export interface PlayerState {
   inventory: Record<StructureKind, number>;
   /** a placed defense picked up to be moved — keeps its damage */
   carrying: { kind: StructureKind; hp: number; maxHp: number } | null;
+  /** grenades in the belt */
+  grenades: number;
+  /** eye height — VR players dodge bolts by ducking */
+  headY: number;
 }
 
 export function newPlayer(id: number): PlayerState {
@@ -129,8 +155,10 @@ export function newPlayer(id: number): PlayerState {
     lastHit: -100,
     present: true,
     scrap: START_SCRAP,
-    inventory: { barricade: 0, turret: 0, tesla: 0, shield: 0 },
+    inventory: { barricade: 0, turret: 0, sentry: 0, railgun: 0, tesla: 0, shield: 0, mine: 0 },
     carrying: null,
+    grenades: 1,
+    headY: 1.7,
   };
 }
 export const CORE_RADIUS = 1.7;
@@ -175,6 +203,7 @@ export function hitSphere(e: Enemy): { y: number; r: number } {
     case "drone": return { y: e.pos.y, r: 0.65 };
     case "brute": return { y: 1.45, r: 1.1 };
     case "titan": return { y: 2.7, r: 1.9 };
+    case "gunner": return { y: 1.15, r: 0.7 };
   }
 }
 
@@ -194,6 +223,8 @@ export class World {
 
   enemies: Enemy[] = [];
   structures: Structure[] = [];
+  projectiles: Projectile[] = [];
+  pods: Pod[] = [];
   events: WorldEvent[] = [];
 
   phase: Phase = "ready";
@@ -208,7 +239,7 @@ export class World {
   players = new Map<number, PlayerState>();
 
   /** pending spawns for the current wave */
-  private spawnQueue: { kind: EnemyKind; at: number }[] = [];
+  private spawnQueue: { kind: EnemyKind; at: number; drop?: number }[] = [];
   private waveT = 0;
   private nextId = 1;
   private gateRot = 0;
@@ -242,7 +273,9 @@ export class World {
   /** solid for walking (player and ground robots) */
   solid(gx: number, gz: number) {
     const t = this.tile(gx, gz);
-    return t !== EMPTY || this.structureAt(gx, gz) !== null;
+    if (t !== EMPTY) return true;
+    const st = this.structureAt(gx, gz);
+    return st !== null && st.kind !== "mine"; // mines are walked over — that's the point
   }
 
   /** Can a structure go here? (and why not, for the ghost) */
@@ -342,7 +375,7 @@ export class World {
    * Place a defense for `who`: the one they're moving if it matches,
    * otherwise one from their bag.
    */
-  place(who: number, kind: StructureKind, gx: number, gz: number): Structure | null {
+  place(who: number, kind: StructureKind, gx: number, gz: number, yaw?: number): Structure | null {
     const p = this.player(who);
     const moving = p.carrying && p.carrying.kind === kind ? p.carrying : null;
     if ((!moving && p.inventory[kind] <= 0) || !this.canPlace(gx, gz)) return null;
@@ -359,8 +392,9 @@ export class World {
       hp: moving ? moving.hp : def.hp,
       maxHp: def.hp,
       cd: 0,
-      yaw: facingAt(x, z),
-      aim: facingAt(x, z),
+      // you choose where it faces (sentries and railguns depend on it)
+      yaw: yaw ?? facingAt(x, z),
+      aim: yaw ?? facingAt(x, z),
       pool: kind === "shield" ? SHIELD.pool : 0,
       lastHit: -100,
       alive: true,
@@ -426,14 +460,18 @@ export class World {
     } else if (this.phase === "wave") {
       this.waveT += dt;
       while (this.spawnQueue.length && this.spawnQueue[0].at <= this.waveT) {
-        this.spawn(this.spawnQueue.shift()!.kind);
+        const q = this.spawnQueue.shift()!;
+        if (q.drop) this.dropPod(q.kind, q.drop);
+        else this.spawn(q.kind);
       }
-      if (this.spawnQueue.length === 0 && !this.enemies.some((e) => e.alive)) this.clearWave();
+      if (this.spawnQueue.length === 0 && this.pods.length === 0 && !this.enemies.some((e) => e.alive)) this.clearWave();
     }
 
     this.updatePlayers(dt);
     this.updateEnemies(dt, false);
     this.updateStructures(dt);
+    this.updateProjectiles(dt);
+    this.updatePods(dt);
     // drop the dead (keep arrays small; structures keep their slots via occ rebuild)
     if (this.enemies.length > 80) this.enemies = this.enemies.filter((e) => e.alive);
   }
@@ -443,8 +481,10 @@ export class World {
     this.phase = "wave";
     this.waveT = 0;
     const groups = WAVES[this.wave - 1];
-    const q: { kind: EnemyKind; at: number }[] = [];
-    for (const g of groups) for (let i = 0; i < g.count; i++) q.push({ kind: g.kind, at: g.delay + i * g.every });
+    const q: { kind: EnemyKind; at: number; drop?: number }[] = [];
+    for (const g of groups) {
+      for (let i = 0; i < g.count; i++) q.push({ kind: g.kind, at: g.delay + i * g.every, drop: g.drop ? g.per ?? 1 : undefined });
+    }
     q.sort((a, b) => a.at - b.at);
     this.spawnQueue = q;
     this.events.push({ t: "waveStart", wave: this.wave });
@@ -463,12 +503,12 @@ export class World {
     }
   }
 
-  private spawn(kind: EnemyKind) {
+  private spawn(kind: EnemyKind, at?: THREE.Vector3) {
     const def = ENEMIES[kind];
     // rotate through the three approaches, a little scatter on the gate
     const gate = GATES[(this.gateRot++ * 2 + (Math.random() < 0.5 ? 0 : 1)) % GATES.length];
-    const x = cellX(gate.gx) + (Math.random() - 0.5) * 0.8;
-    const z = cellZ(gate.gz) + (Math.random() - 0.5) * 0.8;
+    const x = at ? at.x + (Math.random() - 0.5) * 1.2 : cellX(gate.gx) + (Math.random() - 0.5) * 0.8;
+    const z = at ? at.z + (Math.random() - 0.5) * 1.2 : cellZ(gate.gz) + (Math.random() - 0.5) * 0.8;
     const scale = (1 + HP_SCALE_PER_WAVE * (this.wave - 1)) * teamScale(this.headcount);
     const hp = def.hp * scale;
     this.enemies.push({
@@ -656,6 +696,10 @@ export class World {
 
   private updateGround(e: Enemy, dt: number) {
     const def = e.def;
+    if (def.kind === "gunner" && this.gunnerFire(e, dt)) {
+      this.collide(e.pos, def.radius * 0.8);
+      return;
+    }
     let tx = 0, tz = 0; // where to walk
     let attack: (() => void) | null = null;
     const toCore = Math.hypot(e.pos.x, e.pos.z);
@@ -756,6 +800,7 @@ export class World {
       for (let gx = c.gx - 1; gx <= c.gx + 1; gx++) {
         if (!this.solid(gx, gz)) continue;
         if (this.tile(gx, gz) === CORE) continue; // the core is round — below
+        if (this.tile(gx, gz) === EMPTY && this.structureAt(gx, gz)?.kind === "mine") continue;
         const minX = -HALF + gx * CELL, minZ = -HALF + gz * CELL;
         const nx = Math.max(minX, Math.min(p.x, minX + CELL));
         const nz = Math.max(minZ, Math.min(p.z, minZ + CELL));
@@ -789,6 +834,9 @@ export class World {
       if (!s.alive) continue;
       s.cd -= dt;
       if (s.kind === "turret") this.updateTurret(s, dt);
+      else if (s.kind === "sentry") this.updateSentry(s, dt);
+      else if (s.kind === "railgun") this.updateRailgun(s);
+      else if (s.kind === "mine") this.updateMine(s);
       else if (s.kind === "tesla") this.updateTesla(s);
       else if (s.kind === "shield") {
         if (this.time - s.lastHit > SHIELD.regenDelay) s.pool = Math.min(SHIELD.pool, s.pool + SHIELD.regen * dt);
@@ -845,6 +893,237 @@ export class World {
     this.events.push({ t: "zap", points });
   }
 
+  /* --------------------------- new defenses --------------------------- */
+
+  private angleDiff(a: number, b: number) {
+    let d = b - a;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  }
+
+  /** sentry: like a turret, but only within ±90° of where it was placed facing */
+  private updateSentry(s: Structure, dt: number) {
+    let best: Enemy | null = null;
+    let bestScore = Infinity;
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      const dx = e.pos.x - s.pos.x, dz = e.pos.z - s.pos.z;
+      if (Math.hypot(dx, dz) > SENTRY.range) continue;
+      if (Math.abs(this.angleDiff(s.yaw, Math.atan2(dx, dz))) > SENTRY.arc) continue;
+      const score = Math.hypot(e.pos.x, e.pos.z);
+      if (score < bestScore) { bestScore = score; best = e; }
+    }
+    if (!best) {
+      s.aim = turnTo(s.aim, s.yaw, dt * 3); // back to rest
+      return;
+    }
+    s.aim = turnTo(s.aim, Math.atan2(best.pos.x - s.pos.x, best.pos.z - s.pos.z), dt * 12);
+    if (s.cd > 0) return;
+    s.cd = 1 / SENTRY.rate;
+    const muzzle = new THREE.Vector3(s.pos.x + Math.sin(s.aim) * 0.6, 1.0, s.pos.z + Math.cos(s.aim) * 0.6);
+    this.events.push({ t: "tracer", from: muzzle, to: new THREE.Vector3(best.pos.x, hitSphere(best).y, best.pos.z), kind: "turret" });
+    this.damageEnemy(best, SENTRY.damage);
+  }
+
+  /** railgun: never turns; when anything is on its line, one piercing shot down it */
+  private updateRailgun(s: Structure) {
+    if (s.cd > 0) return;
+    const fx = Math.sin(s.yaw), fz = Math.cos(s.yaw);
+    const onLine: Enemy[] = [];
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      const dx = e.pos.x - s.pos.x, dz = e.pos.z - s.pos.z;
+      const along = dx * fx + dz * fz;
+      if (along < 0.5 || along > RAILGUN.range) continue;
+      const side = Math.abs(dx * fz - dz * fx);
+      const hs = hitSphere(e);
+      if (side > RAILGUN.width / 2 + hs.r * 0.6 || hs.y > 3) continue;
+      onLine.push(e);
+    }
+    if (onLine.length === 0) return;
+    s.cd = RAILGUN.interval;
+    const from = new THREE.Vector3(s.pos.x + fx * 0.9, 1.1, s.pos.z + fz * 0.9);
+    const to = new THREE.Vector3(s.pos.x + fx * RAILGUN.range, 1.1, s.pos.z + fz * RAILGUN.range);
+    this.events.push({ t: "rail", from, to });
+    for (const e of onLine) this.damageEnemy(e, RAILGUN.damage, new THREE.Vector3(fx, 0, fz).multiplyScalar(2));
+  }
+
+  /** mine: a ground robot steps close → one big blast, mine gone */
+  private updateMine(s: Structure) {
+    for (const e of this.enemies) {
+      if (!e.alive || e.def.air) continue;
+      if (Math.hypot(e.pos.x - s.pos.x, e.pos.z - s.pos.z) > MINE.trigger + e.def.radius) continue;
+      s.alive = false;
+      this.rebuildOcc();
+      this.blast(s.pos.clone().setY(0.4), MINE.radius, MINE.damage, false);
+      return;
+    }
+  }
+
+  /** area damage to robots (and, for enemy blasts, to players and structures) */
+  private blast(at: THREE.Vector3, radius: number, damage: number, hostile: boolean) {
+    this.events.push({ t: "explode", at, size: radius / 2.2 });
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      const d = Math.hypot(e.pos.x - at.x, hitSphere(e).y - at.y, e.pos.z - at.z);
+      if (d > radius + e.def.radius) continue;
+      const k = 1 - Math.min(1, d / (radius + e.def.radius));
+      const push = new THREE.Vector3(e.pos.x - at.x, 0, e.pos.z - at.z).normalize().multiplyScalar(4 * k);
+      this.damageEnemy(e, damage * (0.4 + 0.6 * k), push);
+    }
+    if (!hostile) return;
+    for (const p of this.players.values()) {
+      if (p.alive && p.present && Math.hypot(p.pos.x - at.x, p.pos.z - at.z) < radius) this.hitPlayer(p, damage);
+    }
+    for (const st of this.structures) {
+      if (st.alive && Math.hypot(st.pos.x - at.x, st.pos.z - at.z) < radius) this.hitStructure(st, damage);
+    }
+  }
+
+  /* --------------------------- gunners & bolts --------------------------- */
+
+  /** in range of something it can see? stand and shoot. Players first, then defenses, then the core. */
+  private gunnerFire(e: Enemy, dt: number): boolean {
+    const range = e.def.attackRange;
+    const eye = new THREE.Vector3(e.pos.x, 1.45, e.pos.z);
+    let target: THREE.Vector3 | null = null;
+    let best = range;
+    for (const p of this.players.values()) {
+      if (!p.alive || !p.present) continue;
+      const head = new THREE.Vector3(p.pos.x, Math.max(0.6, p.headY - 0.25), p.pos.z);
+      const d = head.distanceTo(eye);
+      if (d < best && !this.blocked(eye, head)) {
+        best = d;
+        target = head;
+      }
+    }
+    if (!target) {
+      for (const st of this.structures) {
+        if (!st.alive || st.kind === "mine") continue;
+        const c = new THREE.Vector3(st.pos.x, 0.9, st.pos.z);
+        const d = c.distanceTo(eye);
+        if (d < best && !this.blocked(eye, c)) {
+          best = d;
+          target = c;
+        }
+      }
+    }
+    if (!target && Math.hypot(e.pos.x, e.pos.z) < range + CORE_RADIUS) target = new THREE.Vector3(0, 2, 0);
+    if (!target) return false;
+    e.yaw = turnTo(e.yaw, Math.atan2(target.x - e.pos.x, target.z - e.pos.z), dt * 6);
+    e.attacking = true;
+    if (e.attackCd <= 0) {
+      e.attackCd = e.def.attackEvery;
+      const from = eye.clone().add(new THREE.Vector3(Math.sin(e.yaw) * 0.5, 0, Math.cos(e.yaw) * 0.5));
+      const vel = target.clone().sub(from).normalize().multiplyScalar(BOLT.speed);
+      this.projectiles.push({ id: this.nextId++, kind: "bolt", pos: from, vel, life: 4, alive: true });
+    }
+    return true;
+  }
+
+  /** a player's grenade, thrown with their real arm (VR) */
+  throwGrenade(who: number, pos: THREE.Vector3, vel: THREE.Vector3): boolean {
+    const p = this.player(who);
+    if (p.grenades <= 0) return false;
+    p.grenades--;
+    this.projectiles.push({ id: this.nextId++, kind: "grenade", pos: pos.clone(), vel: vel.clone(), life: GRENADE.fuse, alive: true });
+    return true;
+  }
+
+  buyGrenades(who: number): boolean {
+    const p = this.player(who);
+    if (p.scrap < GRENADE.cost) return false;
+    p.scrap -= GRENADE.cost;
+    p.grenades += GRENADE.pack;
+    return true;
+  }
+
+  private updateProjectiles(dt: number) {
+    for (const pr of this.projectiles) {
+      if (!pr.alive) continue;
+      pr.life -= dt;
+      if (pr.kind === "grenade") pr.vel.y -= 9.8 * dt;
+      pr.pos.addScaledVector(pr.vel, dt);
+      const c = toCell(pr.pos.x, pr.pos.z);
+      const wall = pr.pos.y < 2.4 && (this.tile(c.gx, c.gz) === ROCK || Math.abs(pr.pos.x) > HALF || Math.abs(pr.pos.z) > HALF);
+      if (pr.kind === "grenade") {
+        let hitEnemy = false;
+        for (const e of this.enemies) {
+          if (!e.alive) continue;
+          if (Math.hypot(e.pos.x - pr.pos.x, hitSphere(e).y - pr.pos.y, e.pos.z - pr.pos.z) < hitSphere(e).r + 0.15) { hitEnemy = true; break; }
+        }
+        if (pr.pos.y <= 0.08 || wall || hitEnemy || pr.life <= 0) {
+          pr.alive = false;
+          this.blast(pr.pos.clone().setY(Math.max(0.3, pr.pos.y)), GRENADE.radius, GRENADE.damage, false);
+        }
+        continue;
+      }
+      // bolt: players (head + body), structures, rocks, floor
+      let hit = false;
+      for (const p of this.players.values()) {
+        if (!p.alive || !p.present) continue;
+        const top = Math.max(0.6, p.headY);
+        const y = Math.max(0.2, Math.min(top, pr.pos.y));
+        if (Math.hypot(pr.pos.x - p.pos.x, pr.pos.y - y, pr.pos.z - p.pos.z) < 0.32 + BOLT.radius) {
+          this.hitPlayer(p, ENEMIES.gunner.damage);
+          hit = true;
+          break;
+        }
+      }
+      if (!hit && pr.pos.y < 1.6) {
+        const st = this.structureAt(c.gx, c.gz);
+        if (st && st.kind !== "mine") {
+          this.hitStructure(st, ENEMIES.gunner.damage);
+          hit = true;
+        }
+      }
+      if (!hit && Math.hypot(pr.pos.x, pr.pos.z) < CORE_RADIUS && pr.pos.y < 5) {
+        this.hitCore(ENEMIES.gunner.damage);
+        hit = true;
+      }
+      if (hit || wall || pr.pos.y < 0.05 || pr.life <= 0) {
+        pr.alive = false;
+        this.events.push({ t: "hit", at: pr.pos.clone() });
+      }
+    }
+    if (this.projectiles.some((p) => !p.alive)) this.projectiles = this.projectiles.filter((p) => p.alive);
+  }
+
+  /* ------------------------------ drop pods ------------------------------ */
+
+  /** a pod aimed at an open spot in the yard, away from the core and the walls */
+  private dropPod(kind: EnemyKind, per: number) {
+    for (let tries = 0; tries < 40; tries++) {
+      const a = Math.random() * Math.PI * 2, r = 7 + Math.random() * 14;
+      const x = Math.sin(a) * r, z = Math.cos(a) * r;
+      const c = toCell(x, z);
+      if (this.tile(c.gx, c.gz) !== EMPTY) continue;
+      this.pods.push({ id: this.nextId++, pos: new THREE.Vector3(x, 0, z), y: POD.fallFrom, kind, per, alive: true });
+      return;
+    }
+    for (let i = 0; i < per; i++) this.spawn(kind); // nowhere to land: walk in instead
+  }
+
+  private updatePods(dt: number) {
+    for (const pod of this.pods) {
+      pod.y -= POD.speed * dt;
+      if (pod.y > 0) continue;
+      pod.alive = false;
+      const at = pod.pos.clone().setY(0.5);
+      this.events.push({ t: "podLand", at });
+      // impact hurts whatever it lands on — including you, if you stood under the marker
+      for (const p of this.players.values()) {
+        if (p.alive && p.present && Math.hypot(p.pos.x - at.x, p.pos.z - at.z) < POD.impactRadius) this.hitPlayer(p, POD.impactDamage);
+      }
+      for (const st of this.structures) {
+        if (st.alive && Math.hypot(st.pos.x - at.x, st.pos.z - at.z) < POD.impactRadius) this.hitStructure(st, POD.impactDamage * 2);
+      }
+      for (let i = 0; i < pod.per; i++) this.spawn(pod.kind, pod.pos);
+    }
+    if (this.pods.some((p) => !p.alive)) this.pods = this.pods.filter((p) => p.alive);
+  }
+
   /* ------------------------------ flow field ------------------------------ */
 
   /** Dijkstra from the core outward. Rocks are walls, structures are "expensive". */
@@ -874,7 +1153,7 @@ export class World {
         const t = this.tiles[ni];
         if (t === ROCK || t === SHOP || t === CORE) continue;
         if (dx && dz && (this.tile(gx + dx, gz) === ROCK || this.tile(gx, gz + dz) === ROCK)) continue;
-        const cost = w + (this.occ[ni] >= 0 ? STRUCTURE_COST : 0);
+        const cost = w + (this.occ[ni] >= 0 && this.structures[this.occ[ni]]?.kind !== "mine" ? STRUCTURE_COST : 0);
         const nd = d + cost;
         if (nd < dist[ni]) {
           dist[ni] = nd;

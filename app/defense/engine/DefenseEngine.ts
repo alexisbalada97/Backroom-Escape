@@ -17,6 +17,8 @@ import { Effects } from "./fx";
 import { DefenseAudio } from "./audio";
 import { ShopPanel, ShopAction } from "./shop";
 import { buildSky, buildBeams, Embers, PostFX, bakeEnvironment, buildHalos } from "./atmosphere";
+import { ProjectileRenderer } from "./projectiles";
+import { GRENADE } from "./config";
 
 export type TDState = "idle" | "playing" | "paused" | "won" | "lost";
 export type Mode = "weapon" | StructureKind;
@@ -110,6 +112,12 @@ export class DefenseEngine {
   private flash = new THREE.PointLight(0x9fe8ff, 0, 8, 2);
   private embers: Embers;
   private halos: THREE.Group;
+  private projectiles: ProjectileRenderer;
+  // --- grenades (VR: Y arms one in the left hand, left trigger hold+release throws it)
+  private grenadeArmed = false;
+  private grenadeHeld = false;
+  private grenadeMesh: THREE.Mesh;
+  private handHist: { p: THREE.Vector3; t: number }[] = [];
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -225,12 +233,18 @@ export class DefenseEngine {
     this.embers = new Embers(this.scene);
     this.scene.add(this.flash);
     this.halos = buildHalos(this.scene);
+    this.grenadeMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(0.06, 14, 10),
+      new THREE.MeshStandardMaterial({ color: 0x2a2f24, metalness: 0.5, roughness: 0.5, emissive: 0xff3010, emissiveIntensity: 1.5 }),
+    );
+    this.grenadeMesh.visible = false;
     this.post = new PostFX(this.renderer, this.scene, this.camera, w, h);
     this.arena.sun.castShadow = true;
     this.robots = new RobotRenderer(this.scene, true);
     this.structures = new StructureRenderer(this.scene, true);
     this.ghost = new Ghost(this.scene);
     this.fx = new Effects(this.scene);
+    this.projectiles = new ProjectileRenderer(this.scene, this.fx);
     this.shop = new ShopPanel(this.arena.shopPanelAnchor);
 
     // view models
@@ -408,6 +422,11 @@ export class DefenseEngine {
       if (e.code === "KeyF" && !this.holstered.left) this.meleeFlat();
       if (e.code === "KeyN" || e.code === "Enter") this.doShop({ t: "wave" });
       if (e.code === "KeyX" && this.mode !== "weapon") this.setMode("weapon");
+      if (e.code === "KeyG" && this.me.grenades > 0 && this.me.alive) {
+        const eye = this.camera.getWorldPosition(new THREE.Vector3());
+        const dir = this.camera.getWorldDirection(new THREE.Vector3());
+        this.launchGrenade(eye.addScaledVector(dir, 0.5), dir.multiplyScalar(13).add(new THREE.Vector3(0, 3, 0)));
+      }
       if (e.code === "KeyH") {
         const on = !(this.holstered.right && this.holstered.left);
         this.setHolster("right", on);
@@ -570,7 +589,7 @@ export class DefenseEngine {
     this.renderer.toneMappingExposure = 1.1;
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.bodyYaw = this.yaw;
-    this.toast("TRIGGER FIRE · SWING LEFT HAND · GRIP AT HIP = HOLSTER · GRIP ON A HANDLE = MOVE IT", 7);
+    this.toast("TRIGGER FIRE · SWING LEFT HAND · Y = GRENADE · GRIP AT HIP = HOLSTER · GRIP ON A HANDLE = MOVE IT · DUCK THE GREEN BOLTS", 8);
   }
 
   private onVREnd() {
@@ -764,7 +783,32 @@ export class DefenseEngine {
     if (hands.right.aDown) this.cycleMode();
     if (hands.right.bDown && this.mode !== "weapon") this.setMode("weapon");
     if (hands.left.aDown) this.doShop({ t: "wave" }); // X
-    if (hands.left.triggerDown && this.mode === "weapon") this.clickQueued = true; // left trigger also clicks the shop
+    // Y: arm a grenade in the left hand (puts the baton away)
+    if (hands.left.bDown && !this.grenadeArmed) {
+      if (this.me.grenades > 0) {
+        this.grenadeArmed = true;
+        this.setHolster("left", true);
+        const lg = this.vr.grip("left");
+        if (lg) {
+          lg.add(this.grenadeMesh);
+          this.grenadeMesh.position.set(0, -0.02, -0.06);
+        }
+        this.grenadeMesh.visible = true;
+        this.vr.pulse("left", 0.4, 40);
+      } else this.toast("NO GRENADES — BUY A PACK AT THE TERMINAL", 2);
+    }
+    if (this.grenadeArmed) {
+      // track the hand so the throw carries your real arm speed
+      const lg = this.vr.grip("left");
+      if (lg) {
+        this.handHist.push({ p: lg.getWorldPosition(new THREE.Vector3()), t: this.elapsed });
+        // keep ~150 ms of hand motion: the release swing, not the wind-up
+        // (and at least 6 samples, so a slow frame rate never empties it)
+        while (this.handHist.length > 6 && this.elapsed - this.handHist[0].t > 0.15) this.handHist.shift();
+      }
+      if (hands.left.triggerDown) this.grenadeHeld = true;
+      if (this.grenadeHeld && !hands.left.trigger) this.throwGrenadeVR(dt);
+    } else if (hands.left.triggerDown && this.mode === "weapon") this.clickQueued = true; // left trigger also clicks the shop
 
     this.placeHolsters(dt);
     this.updateGrab(hands.right.gripDown, hands.left.gripDown);
@@ -772,6 +816,40 @@ export class DefenseEngine {
     this.renderer.toneMappingExposure = 1.1 * (p.alive ? 1 - this.hurtFlash * 0.35 : 0.25);
   }
   private snapArmed = true;
+
+  /** release: velocity = how your hand was actually moving over the last frames */
+  private throwGrenadeVR(dt: number) {
+    this.grenadeArmed = false;
+    this.grenadeHeld = false;
+    this.grenadeMesh.visible = false;
+    this.grenadeMesh.removeFromParent();
+    const h = this.handHist;
+    const from = h.length ? h[h.length - 1].p.clone() : this.me.pos.clone().setY(1.3);
+    // peak hand velocity over the window: people brake their arm as they let go,
+    // so the last sample alone would throw the grenade at their feet
+    const vel = new THREE.Vector3();
+    for (let i = 1; i < h.length; i++) {
+      const span = h[i].t - h[i - 1].t;
+      if (span < 1e-3) continue;
+      const v = h[i].p.clone().sub(h[i - 1].p).divideScalar(span);
+      if (v.lengthSq() > vel.lengthSq()) vel.copy(v);
+    }
+    void dt;
+    vel.multiplyScalar(1.35); // a little help — nobody throws hard in a living room
+    if (vel.length() > 28) vel.setLength(28);
+    this.handHist = [];
+    this.launchGrenade(from, vel);
+    this.vr.pulse("left", 0.6, 50);
+  }
+
+  private launchGrenade(from: THREE.Vector3, vel: THREE.Vector3) {
+    this.audio.play("whoosh", from, 0.8);
+    if (this.isGuest) {
+      if (this.me.grenades <= 0) return;
+      this.me.grenades--;
+      this.net!.send({ t: "throw", p: [r2(from.x), r2(from.y), r2(from.z)], v: [r2(vel.x), r2(vel.y), r2(vel.z)] });
+    } else this.world.throwGrenade(this.myId, from, vel);
+  }
 
   /** VR melee: the baton hits whatever its tip passes through fast enough */
   private updateSwing(dt: number) {
@@ -838,6 +916,7 @@ export class DefenseEngine {
     const nearShop = this.nearShop;
     const hover = nearShop && p.alive ? this.shop.hover(origin, dir) : null;
     this.shop.setState({
+      grenades: this.me.grenades,
       scrap: Math.floor(this.me.scrap),
       inventory: this.me.inventory,
       phase: this.world.phase,
@@ -858,7 +937,7 @@ export class DefenseEngine {
       }
     }
     const ok = cell ? this.world.canPlace(cell.gx, cell.gz) : false;
-    this.ghost.show(ghostKind, cell ? cellX(cell.gx) : 0, cell ? cellZ(cell.gz) : 0, ok);
+    this.ghost.show(ghostKind, cell ? cellX(cell.gx) : 0, cell ? cellZ(cell.gz) : 0, ok, cell ? this.placeYaw(cell.gx, cell.gz) : 0);
 
     // VR laser pointer when there is something to point at
     if (this.inVR) {
@@ -888,6 +967,8 @@ export class DefenseEngine {
     const grabName = this.grabTarget ? STRUCTURES[this.grabTarget.kind].name : "";
     this.prompt = !p.alive
       ? null
+      : this.grenadeArmed
+        ? this.grenadeHeld ? "SWING AND LET GO OF THE TRIGGER" : "GRENADE ARMED — HOLD LEFT TRIGGER, SWING, RELEASE"
       : hover
         ? null
         : p.carrying
@@ -1050,6 +1131,21 @@ export class DefenseEngine {
       this.toast("GO TO THE YELLOW TERMINAL TO BUY");
       return;
     }
+    if (a.t === "grenades") {
+      if (this.me.scrap < GRENADE.cost) {
+        this.audio.play("deny");
+        this.toast(`GRENADES COST ${GRENADE.cost}`);
+        return;
+      }
+      if (this.isGuest) {
+        this.net!.send({ t: "buyg" });
+        this.me.grenades += GRENADE.pack; // optimistic; the snapshot settles it
+        this.me.scrap -= GRENADE.cost;
+      } else this.world.buyGrenades(this.myId);
+      this.audio.play("buy");
+      this.toast(`+${GRENADE.pack} GRENADES — Y TO ARM, LEFT TRIGGER: HOLD, SWING, RELEASE`, 3.5);
+      return;
+    }
     if (this.me.scrap < STRUCTURES[a.kind].cost) {
       this.bought(a.kind, false);
       return;
@@ -1070,6 +1166,15 @@ export class DefenseEngine {
     this.setMode(kind);
   }
 
+  /** defenses face the way you're pointing: away from you, toward where you placed it */
+  private placeYaw(gx: number, gz: number) {
+    const p = this.me.pos;
+    const dx = cellX(gx) - p.x, dz = cellZ(gz) - p.z;
+    // snap to 45° so lines and arcs are easy to read
+    const yaw = Math.atan2(dx, dz);
+    return Math.round(yaw / (Math.PI / 4)) * (Math.PI / 4);
+  }
+
   private placeAt(gx: number, gz: number, ok: boolean) {
     const kind = this.mode;
     if (kind === "weapon") return;
@@ -1080,13 +1185,13 @@ export class DefenseEngine {
     }
     if (this.isGuest) {
       // optimistic: show it now, the host's snapshot makes it real (or not)
-      this.net!.send({ t: "place", kind, gx, gz });
+      this.net!.send({ t: "place", kind, gx, gz, yaw: this.placeYaw(gx, gz) });
       if (moving) this.me.carrying = null;
       else this.me.inventory[kind]--;
       this.placed(kind, new THREE.Vector3(cellX(gx), 0, cellZ(gz)));
       return;
     }
-    const s = this.world.place(this.myId, kind, gx, gz);
+    const s = this.world.place(this.myId, kind, gx, gz, this.placeYaw(gx, gz));
     if (s) this.placed(kind, s.pos);
   }
 
@@ -1160,6 +1265,23 @@ export class DefenseEngine {
         if (ev.kind === "player" && by === this.myId) break; // drew my own already
         this.fx.tracer(ev.from, ev.to, ev.kind);
         this.audio.play(ev.kind === "drone" ? "drone" : ev.kind === "player" ? "blaster" : "turret", ev.from, 0.5);
+        break;
+      case "rail":
+        this.fx.beam(ev.from, ev.to, 0x80c0ff, 0.22, 0.35);
+        this.fx.beam(ev.from, ev.to, 0xffffff, 0.06, 0.25);
+        this.fx.burst(ev.from, 12, 0x80c0ff, 4, 0.4);
+        this.audio.play("zap", ev.from, 1);
+        this.audio.play("bigExplode", ev.from, 0.25);
+        break;
+      case "podLand": {
+        this.fx.explode(ev.at, 1.6);
+        this.audio.play("bigExplode", ev.at, 0.9);
+        const d = ev.at.distanceTo(this.me.pos);
+        if (this.inVR && d < 12) this.vr.pulse("both", 0.8 * (1 - d / 12), 200);
+        break;
+      }
+      case "hit":
+        this.fx.burst(ev.at, 6, 0x60ff80, 3, 0.3);
         break;
       case "zap":
         this.fx.zap(ev.points);
@@ -1270,6 +1392,7 @@ export class DefenseEngine {
         const p = w.player(from);
         p.pos.set(m.p.x, 0, m.p.z);
         p.present = m.p.st === "playing" || m.p.st === "paused";
+        p.headY = m.p.hy || 1.7;
         this.poses.set(from, { ...m.p, id: from });
         break;
       }
@@ -1280,13 +1403,19 @@ export class DefenseEngine {
         break;
       }
       case "place": {
-        const s = w.place(from, m.kind, m.gx, m.gz);
+        const s = w.place(from, m.kind, m.gx, m.gz, m.yaw);
         if (!s) this.net!.sendTo(from, { t: "res", what: "place", kind: m.kind, ok: false });
         else this.audio.play("place", s.pos);
         break;
       }
       case "wave":
         if (w.phase === "ready" || w.phase === "build") w.startWaves();
+        break;
+      case "throw":
+        w.throwGrenade(from, new THREE.Vector3(m.p[0], m.p[1], m.p[2]), new THREE.Vector3(m.v[0], m.v[1], m.v[2]));
+        break;
+      case "buyg":
+        w.buyGrenades(from);
         break;
       case "pickup": {
         const st = w.structures.find((x) => x.id === m.id && x.alive);
@@ -1448,6 +1577,8 @@ export class DefenseEngine {
     const camPos = this.camera.getWorldPosition(this.vB);
     this.robots.update(w.enemies, this.elapsed);
     this.robotFx(dt);
+    this.projectiles.update(w.projectiles, w.pods, dt, this.elapsed);
+    if (this.inVR) this.me.headY = camPos.y;
     this.updateAvatars(dt);
     this.structures.highlight(this.state === "playing" ? this.grabTarget?.id ?? null : null, this.elapsed);
     this.structures.sync(w.structures, dt, camPos, this.elapsed);
@@ -1548,7 +1679,7 @@ export class DefenseEngine {
       this.vr.hud.setStatus({
         lines: [
           { text: `WAVE ${Math.max(1, w.wave)}/${WAVES.length} · ${phase}`, bold: true },
-          { text: `SCRAP ${Math.floor(p.scrap)}`, color: "#f0d070" },
+          { text: `SCRAP ${Math.floor(p.scrap)} · GRENADES ${p.grenades}`, color: "#f0d070" },
           { text: `CORE ${Math.round(hud.core * 100)}% · HP ${Math.round(hud.hp * 100)}%`, color: hud.hp < 0.35 ? "#ff8080" : undefined },
           {
             text: p.carrying

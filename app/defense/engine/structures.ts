@@ -4,7 +4,7 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 
 const rbox = (w: number, h: number, d: number, r = 0.04) =>
   new RoundedBoxGeometry(w, h, d, 2, Math.min(r, w / 2.2, h / 2.2, d / 2.2));
-import { SHIELD, StructureKind } from "./config";
+import { SHIELD, SENTRY, RAILGUN, StructureKind } from "./config";
 
 /** Meshes for placed defenses, plus the placement ghost. */
 
@@ -155,6 +155,75 @@ export function buildModel(kind: StructureKind): { root: THREE.Group; head?: THR
     root.add(head);
     return { root, head, glow };
   }
+  if (kind === "sentry") {
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.62, 0.35, 6), dark);
+    base.position.y = 0.175;
+    root.add(base);
+    const head = new THREE.Group();
+    head.position.y = 0.85;
+    const glow = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xff8a30, emissiveIntensity: 1.6 });
+    const body = new THREE.Mesh(rbox(0.5, 0.36, 0.5, 0.08), steel);
+    // armored front plate — it's built to face one way
+    const plate = new THREE.Mesh(rbox(0.86, 0.6, 0.08, 0.03), hazard);
+    plate.position.set(0, 0.05, 0.3);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.8, 10).rotateX(Math.PI / 2), dark);
+    barrel.position.set(0, 0.02, 0.62);
+    const eye = new THREE.Mesh(rbox(0.3, 0.06, 0.03, 0.01), glow);
+    eye.position.set(0, 0.2, 0.35);
+    head.add(body, plate, barrel, eye);
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.5, 10), dark);
+    post.position.y = 0.55;
+    root.add(post, head);
+    // its 180° field of fire, painted on the floor
+    const fan = new THREE.Mesh(
+      new THREE.CircleGeometry(SENTRY.range, 40, -Math.PI / 2, Math.PI).rotateX(-Math.PI / 2).rotateY(Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0xff8a30, transparent: true, opacity: 0.05, depthWrite: false, fog: false }),
+    );
+    fan.position.y = 0.02;
+    fan.name = "arc";
+    root.add(fan);
+    return { root, head, glow };
+  }
+  if (kind === "railgun") {
+    const base = new THREE.Mesh(rbox(0.9, 0.3, 1.1, 0.06), dark);
+    base.position.y = 0.15;
+    root.add(base);
+    const glow = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x60a0ff, emissiveIntensity: 0.3 });
+    for (const sx of [-0.13, 0.13]) {
+      const rail = new THREE.Mesh(rbox(0.07, 0.12, 1.7, 0.02), steel);
+      rail.position.set(sx, 1.05, 0.35);
+      root.add(rail);
+    }
+    for (let i = 0; i < 5; i++) {
+      const coil = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.035, 6, 16), i % 2 ? steel : glow);
+      coil.position.set(0, 1.05, -0.1 + i * 0.28);
+      root.add(coil);
+    }
+    const capacitor = new THREE.Mesh(rbox(0.5, 0.5, 0.5, 0.08), steel);
+    capacitor.position.set(0, 0.6, -0.25);
+    const core = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 1.5, 10).rotateX(Math.PI / 2), glow);
+    core.position.set(0, 1.05, 0.3);
+    root.add(capacitor, core);
+    // its line of fire on the floor — nothing off this line will ever be hit
+    const line = new THREE.Mesh(
+      new THREE.PlaneGeometry(RAILGUN.width, RAILGUN.range).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x60a0ff, transparent: true, opacity: 0.07, depthWrite: false, fog: false }),
+    );
+    line.position.set(0, 0.02, RAILGUN.range / 2 + 0.5);
+    root.add(line);
+    return { root, glow };
+  }
+  if (kind === "mine") {
+    const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.48, 0.12, 16), dark);
+    disc.position.y = 0.06;
+    const top = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.32, 0.08, 16), hazard);
+    top.position.y = 0.15;
+    const glow = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0xff2010, emissiveIntensity: 2 });
+    const led = new THREE.Mesh(new THREE.SphereGeometry(0.05, 10, 8), glow);
+    led.position.y = 0.21;
+    root.add(disc, top, led);
+    return { root, glow };
+  }
   if (kind === "tesla") {
     const base = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.68, 0.32, 6), dark);
     base.position.y = 0.16;
@@ -268,7 +337,11 @@ class StructureView {
     if (this.head) this.head.rotation.y = s.aim - s.yaw; // aim is world space
     if (this.glow) {
       this.pulse += dt;
-      const base = s.kind === "tesla" ? 1.2 + Math.sin(this.pulse * 9) * 0.4 : 1.4;
+      const base =
+        s.kind === "tesla" ? 1.2 + Math.sin(this.pulse * 9) * 0.4
+        : s.kind === "railgun" ? 0.2 + 2.4 * Math.max(0, 1 - Math.max(0, s.cd) / RAILGUN.interval) // charge
+        : s.kind === "mine" ? (Math.sin(this.pulse * 6) > 0.6 ? 3 : 0.2) // blink
+        : 1.4;
       this.glow.emissiveIntensity = base;
     }
     if (this.crystal) {
@@ -399,7 +472,7 @@ export class Ghost {
     scene.add(this.root);
   }
 
-  show(kind: StructureKind | null, x: number, z: number, ok: boolean) {
+  show(kind: StructureKind | null, x: number, z: number, ok: boolean, yaw?: number) {
     if (!kind) {
       this.root.visible = false;
       return;
@@ -422,7 +495,7 @@ export class Ghost {
       });
     }
     this.root.position.set(x, 0, z);
-    this.root.rotation.y = facingAt(x, z);
+    this.root.rotation.y = yaw ?? facingAt(x, z);
     this.root.visible = true;
     const t = performance.now() / 1000;
     this.okMat.uniforms.uTime.value = t;

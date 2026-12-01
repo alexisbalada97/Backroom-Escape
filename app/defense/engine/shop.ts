@@ -1,10 +1,11 @@
 import * as THREE from "three";
-import { SHOP_ORDER, STRUCTURES, StructureKind } from "./config";
+import { SHOP_ORDER, STRUCTURES, StructureKind, GRENADE } from "./config";
 import type { Phase } from "./world";
 
-export type ShopAction = { t: "buy"; kind: StructureKind } | { t: "wave" };
+export type ShopAction = { t: "buy"; kind: StructureKind } | { t: "grenades" } | { t: "wave" };
 
 interface ShopView {
+  grenades: number;
   scrap: number;
   inventory: Record<StructureKind, number>;
   phase: Phase;
@@ -15,9 +16,14 @@ interface ShopView {
 
 const W = 1024, H = 680;
 const PANEL_W = 1.15, PANEL_H = (PANEL_W * H) / W;
-/** button rects in canvas px: 4 items + the wave button */
-const ROWS = SHOP_ORDER.map((kind, i) => ({ kind, x: 40, y: 110 + i * 112, w: W - 80, h: 96 }));
-const WAVE_BTN = { x: 40, y: 568, w: W - 80, h: 84 };
+/** 8 tiles in two columns (7 defenses + a grenade pack) + the wave button */
+type Item = { a: ShopAction; x: number; y: number; w: number; h: number };
+const ITEMS: Item[] = [
+  ...SHOP_ORDER.map((kind) => ({ t: "buy" as const, kind })),
+  { t: "grenades" as const },
+].map((a, i) => ({ a, x: 40 + (i % 2) * 482, y: 104 + Math.floor(i / 2) * 112, w: 462, h: 100 }));
+const ROWS = ITEMS; // (kept name for the "step closer" overlay below)
+const WAVE_BTN = { x: 40, y: 572, w: W - 80, h: 84 };
 
 
 /**
@@ -59,14 +65,14 @@ export class ShopPanel {
     if (!hit || !hit.uv) return null;
     this.hoverDist = hit.distance;
     const px = hit.uv.x * W, py = (1 - hit.uv.y) * H;
-    for (const r of ROWS) if (inRect(px, py, r)) return { t: "buy", kind: r.kind };
+    for (const r of ITEMS) if (inRect(px, py, r)) return r.a;
     if (inRect(px, py, WAVE_BTN)) return { t: "wave" };
     return null;
   }
 
   setState(v: ShopView) {
-    const hk = v.hover ? (v.hover.t === "buy" ? v.hover.kind : "wave") : "";
-    const key = `${v.scrap}|${SHOP_ORDER.map((k) => v.inventory[k]).join(",")}|${v.phase}|${v.near}|${hk}|${v.wave}`;
+    const hk = v.hover ? (v.hover.t === "buy" ? v.hover.kind : v.hover.t) : "";
+    const key = `${v.scrap}|${SHOP_ORDER.map((k) => v.inventory[k]).join(",")}|${v.grenades}|${v.phase}|${v.near}|${hk}|${v.wave}`;
     if (key === this.key) return;
     this.key = key;
     this.draw(v, hk);
@@ -96,35 +102,41 @@ export class ShopPanel {
     g.fillText(`◆ ${v.scrap}`, W - 40, 50);
     g.shadowBlur = 0;
 
-    for (const r of ROWS) {
-      const def = STRUCTURES[r.kind];
-      const afford = v.scrap >= def.cost;
-      const hot = hk === r.kind;
-      clipped(g, r.x, r.y, r.w, r.h, 16);
+    for (const r of ITEMS) {
+      const isG = r.a.t === "grenades";
+      const kind = r.a.t === "buy" ? r.a.kind : null;
+      const name = kind ? STRUCTURES[kind].name : `GRENADES ×${GRENADE.pack}`;
+      const blurb = kind ? STRUCTURES[kind].blurb : "Y arms · swing + let go";
+      const cost = kind ? STRUCTURES[kind].cost : GRENADE.cost;
+      const have = kind ? v.inventory[kind] : v.grenades;
+      const afford = v.scrap >= cost;
+      const hot = hk === (kind ?? "grenades");
+      clipped(g, r.x, r.y, r.w, r.h, 14);
       g.fillStyle = hot ? "rgba(232,192,64,0.22)" : "rgba(120,200,255,0.05)";
       g.fill();
       g.strokeStyle = hot ? "#e8c040" : "rgba(120,200,255,0.25)";
       g.lineWidth = hot ? 4 : 2;
       g.stroke();
-      // icon tile
-      clipped(g, r.x + 14, r.y + 12, 72, 72, 10);
+      clipped(g, r.x + 10, r.y + 12, 76, 76, 10);
       g.fillStyle = afford ? "rgba(64,224,255,0.12)" : "rgba(255,255,255,0.04)";
       g.fill();
-      drawIcon(g, r.kind, r.x + 50, r.y + 48, afford ? "#bfe9ff" : "#4c5d66");
+      drawIcon(g, isG ? "grenades" : kind!, r.x + 48, r.y + 50, afford ? "#bfe9ff" : "#4c5d66");
       g.textAlign = "left";
       g.fillStyle = afford ? "#e8f8ff" : "#5d7380";
-      g.font = "bold 38px monospace";
-      g.fillText(def.name, r.x + 108, r.y + 32);
-      g.font = "26px monospace";
+      g.font = "bold 30px monospace";
+      g.fillText(name, r.x + 100, r.y + 30);
+      g.font = "20px monospace";
       g.fillStyle = afford ? "rgba(191,233,255,0.65)" : "#4c5d66";
-      g.fillText(def.blurb, r.x + 108, r.y + 70);
+      g.fillText(blurb, r.x + 100, r.y + 64, r.w - 110);
       g.textAlign = "right";
-      g.font = "bold 40px monospace";
+      g.font = "bold 32px monospace";
       g.fillStyle = afford ? "#ffd76a" : "#8a4040";
-      g.fillText(`${def.cost}`, r.x + r.w - 24, r.y + 32);
-      g.font = "22px monospace";
-      g.fillStyle = "rgba(191,233,255,0.6)";
-      g.fillText(v.inventory[r.kind] ? `IN BAG ×${v.inventory[r.kind]}` : afford ? "" : "NEED SCRAP", r.x + r.w - 24, r.y + 70);
+      g.fillText(`${cost}`, r.x + r.w - 16, r.y + 30);
+      if (have) {
+        g.font = "18px monospace";
+        g.fillStyle = "rgba(191,233,255,0.7)";
+        g.fillText(`HAVE ${have}`, r.x + r.w - 16, r.y + 86);
+      }
     }
 
     const canStart = v.phase === "ready" || v.phase === "build";
@@ -151,7 +163,7 @@ export class ShopPanel {
 
     if (!v.near) {
       g.fillStyle = "rgba(0,0,0,0.65)";
-      g.fillRect(0, 96, W, ROWS[3].y + ROWS[3].h - 96);
+      g.fillRect(0, 96, W, ROWS[ROWS.length - 1].y + ROWS[ROWS.length - 1].h - 96);
       g.fillStyle = "#e8c040";
       g.font = "bold 40px monospace";
       g.fillText("STEP INTO THE YELLOW RING", W / 2, 330);
@@ -172,7 +184,7 @@ function clipped(g: CanvasRenderingContext2D, x: number, y: number, w: number, h
 }
 
 /** tiny vector pictograms of each defense */
-function drawIcon(g: CanvasRenderingContext2D, kind: StructureKind, cx: number, cy: number, col: string) {
+function drawIcon(g: CanvasRenderingContext2D, kind: StructureKind | "grenades", cx: number, cy: number, col: string) {
   g.save();
   g.translate(cx, cy);
   g.strokeStyle = col;
@@ -191,6 +203,22 @@ function drawIcon(g: CanvasRenderingContext2D, kind: StructureKind, cx: number, 
     g.fillRect(14, -10, 16, 4);
     g.fillRect(14, -2, 16, 4);
     g.beginPath(); g.moveTo(-18, 22); g.lineTo(0, 6); g.lineTo(18, 22); g.stroke();
+  } else if (kind === "sentry") {
+    g.beginPath(); g.arc(0, 10, 26, Math.PI, 0); g.stroke();
+    g.fillRect(-10, -6, 20, 16);
+    g.fillRect(-3, -26, 6, 22);
+  } else if (kind === "railgun") {
+    g.fillRect(-26, -9, 52, 5);
+    g.fillRect(-26, 4, 52, 5);
+    g.strokeRect(-14, -16, 18, 32);
+    g.beginPath(); g.moveTo(-30, 0); g.lineTo(30, 0); g.stroke();
+  } else if (kind === "mine") {
+    g.beginPath(); g.ellipse(0, 8, 24, 9, 0, 0, Math.PI * 2); g.stroke();
+    g.beginPath(); g.arc(0, 2, 5, 0, Math.PI * 2); g.fill();
+  } else if (kind === "grenades") {
+    g.beginPath(); g.arc(0, 6, 16, 0, Math.PI * 2); g.stroke();
+    g.fillRect(-6, -16, 12, 8);
+    g.beginPath(); g.moveTo(6, -14); g.lineTo(18, -22); g.stroke();
   } else if (kind === "tesla") {
     g.beginPath(); g.ellipse(0, -18, 16, 6, 0, 0, Math.PI * 2); g.stroke();
     g.strokeRect(-5, -12, 10, 30);

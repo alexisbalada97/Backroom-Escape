@@ -12,7 +12,7 @@ import { World, WorldEvent, Enemy, Structure, Phase, cellX, cellZ, facingAt } fr
  * owns robots, structures, the core, wallets and anything that costs scrap.
  */
 
-const KINDS: EnemyKind[] = ["crawler", "walker", "drone", "brute", "titan"];
+const KINDS: EnemyKind[] = ["crawler", "walker", "drone", "brute", "titan", "gunner"];
 const PHASES: Phase[] = ["ready", "build", "wave", "won", "lost"];
 const TRACERS = ["turret", "drone", "player"] as const;
 
@@ -37,6 +37,8 @@ export interface TDPlayerSnap {
   inv?: number[];
   /** what they're moving: [kind index, hp] */
   cr?: [number, number] | null;
+  /** grenades in the belt */
+  gr?: number;
 }
 
 export interface TDSnap {
@@ -49,8 +51,12 @@ export interface TDSnap {
   ps: TDPlayerSnap[];
   /** enemies: id, kind, x, y, z, yaw, hp%, attacking */
   es: number[];
-  /** structures: id, kind, gx, gz, hp, maxHp, aim, pool */
+  /** structures: id, kind, gx, gz, hp, maxHp, aim, pool, yaw */
   ss: number[];
+  /** projectiles: id, kind (0 bolt / 1 grenade), x, y, z, vx, vy, vz */
+  pj: number[];
+  /** pods: id, x, z, altitude */
+  pd: number[];
   /** events since the last snapshot */
   ev: (string | number)[][];
 }
@@ -59,11 +65,13 @@ export type TDMsg =
   | { t: "p"; p: TDPlayerSnap }
   | { t: "snap"; s: TDSnap }
   | { t: "buy"; kind: StructureKind }
-  | { t: "place"; kind: StructureKind; gx: number; gz: number }
+  | { t: "place"; kind: StructureKind; gx: number; gz: number; yaw?: number }
   | { t: "wave" }
   | { t: "dmg"; id: number; a: number; kx: number; kz: number }
   | { t: "shot"; f: number[]; to: number[] }
   | { t: "pickup"; id: number }
+  | { t: "throw"; p: number[]; v: number[] }
+  | { t: "buyg" }
   | { t: "res"; ok: boolean; what: "buy" | "place" | "pickup"; kind: StructureKind }
   | { t: "left"; id: number };
 
@@ -156,7 +164,7 @@ export function encodeSnap(w: World, poses: Map<number, TDPlayerSnap>, ev: (stri
   const ss: number[] = [];
   for (const s of w.structures) {
     if (!s.alive) continue;
-    ss.push(s.id, SHOP_ORDER.indexOf(s.kind), s.gx, s.gz, Math.ceil(s.hp), s.maxHp, r2(s.aim), Math.round(s.pool));
+    ss.push(s.id, SHOP_ORDER.indexOf(s.kind), s.gx, s.gz, Math.ceil(s.hp), s.maxHp, r2(s.aim), Math.round(s.pool), r2(s.yaw));
   }
   const ps: TDPlayerSnap[] = [];
   for (const p of w.players.values()) {
@@ -172,9 +180,19 @@ export function encodeSnap(w: World, poses: Map<number, TDPlayerSnap>, ev: (stri
       sc: r1(p.scrap),
       inv: SHOP_ORDER.map((k) => p.inventory[k]),
       cr: p.carrying ? [SHOP_ORDER.indexOf(p.carrying.kind), Math.ceil(p.carrying.hp)] : null,
+      gr: p.grenades,
     });
   }
+  const pj: number[] = [];
+  for (const p of w.projectiles) {
+    if (!p.alive) continue;
+    pj.push(p.id, p.kind === "bolt" ? 0 : 1, r2(p.pos.x), r2(p.pos.y), r2(p.pos.z), r2(p.vel.x), r2(p.vel.y), r2(p.vel.z));
+  }
+  const pd: number[] = [];
+  for (const p of w.pods) pd.push(p.id, r2(p.pos.x), r2(p.pos.z), r1(p.y));
   return {
+    pj,
+    pd,
     ph: PHASES.indexOf(w.phase),
     w: w.wave,
     bt: r1(w.buildTimer),
@@ -218,6 +236,7 @@ export class Replica {
       st.scrap = p.sc ?? st.scrap;
       if (p.inv) SHOP_ORDER.forEach((k, i) => (st.inventory[k] = p.inv![i]));
       st.carrying = p.cr ? { kind: SHOP_ORDER[p.cr[0]], hp: p.cr[1], maxHp: p.cr[1] } : null;
+      if (p.gr !== undefined) st.grenades = p.gr;
       if (p.id !== myId) {
         st.pos.set(p.x, 0, p.z);
         this.poses.set(p.id, p);
@@ -263,7 +282,7 @@ export class Replica {
     const old = new Map<number, Structure>();
     for (const st of w.structures) old.set(st.id, st);
     const list: Structure[] = [];
-    for (let i = 0; i < s.ss.length; i += 8) {
+    for (let i = 0; i < s.ss.length; i += 9) {
       const id = s.ss[i];
       let st = old.get(id);
       if (!st) {
@@ -271,7 +290,7 @@ export class Replica {
         const x = cellX(gx), z = cellZ(gz);
         st = {
           id, kind: SHOP_ORDER[s.ss[i + 1]], gx, gz, pos: new THREE.Vector3(x, 0, z),
-          hp: 0, maxHp: 0, cd: 0, yaw: facingAt(x, z), aim: 0, pool: 0, lastHit: -100, alive: true,
+          hp: 0, maxHp: 0, cd: 0, yaw: s.ss[i + 8] ?? facingAt(x, z), aim: 0, pool: 0, lastHit: -100, alive: true,
         };
       }
       st.hp = s.ss[i + 4];
@@ -282,10 +301,30 @@ export class Replica {
     }
     for (const st of old.values()) if (!list.includes(st)) st.alive = false;
     w.setStructures(list);
+
+    // projectiles + pods: taken as-is, then extrapolated locally until the next snapshot
+    w.projectiles = [];
+    for (let i = 0; i < s.pj.length; i += 8) {
+      w.projectiles.push({
+        id: s.pj[i], kind: s.pj[i + 1] === 0 ? "bolt" : "grenade",
+        pos: new THREE.Vector3(s.pj[i + 2], s.pj[i + 3], s.pj[i + 4]),
+        vel: new THREE.Vector3(s.pj[i + 5], s.pj[i + 6], s.pj[i + 7]),
+        life: 1, alive: true,
+      });
+    }
+    w.pods = [];
+    for (let i = 0; i < s.pd.length; i += 4) {
+      w.pods.push({ id: s.pd[i], pos: new THREE.Vector3(s.pd[i + 1], 0, s.pd[i + 2]), y: s.pd[i + 3], kind: "crawler", per: 0, alive: true });
+    }
   }
 
   /** move replicated robots toward their latest snapshot */
   interpolate(w: World, dt: number) {
+    for (const p of w.projectiles) {
+      if (p.kind === "grenade") p.vel.y -= 9.8 * dt;
+      p.pos.addScaledVector(p.vel, dt);
+    }
+    for (const p of w.pods) p.y = Math.max(0, p.y - 20 * dt);
     const k = Math.min(1, dt * 12);
     for (const e of w.enemies) {
       const t = this.target.get(e.id);
