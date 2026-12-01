@@ -128,6 +128,8 @@ export const MINE = { trigger: 1.3, radius: 3.4, damage: 190 };
 /* ------------------------------- gadgets ------------------------------- */
 
 export const BOMBER = { radius: 3.2 };
+/** repair beam (free right hand + trigger, pointed at a defense): hp/s, and scrap per hp */
+export const REPAIR = { rate: 45, costPerHp: 0.12, range: 6 };
 /** blaster alt mode (right stick click): a close-range spread */
 export const SCATTER = { pellets: 7, spread: 0.11, damage: 9, rate: 1.7, heat: 0.3, range: 16 };
 /** overcharge cells dropped by robots: grab one for rapid fire with no heat */

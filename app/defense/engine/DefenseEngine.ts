@@ -18,7 +18,7 @@ import { DefenseAudio } from "./audio";
 import { ShopPanel, ShopAction } from "./shop";
 import { buildSky, buildBeams, Embers, PostFX, bakeEnvironment, buildHalos } from "./atmosphere";
 import { ProjectileRenderer } from "./projectiles";
-import { GRENADE, SCATTER, OVERCHARGE } from "./config";
+import { GRENADE, SCATTER, OVERCHARGE, REPAIR } from "./config";
 
 export type TDState = "idle" | "playing" | "paused" | "won" | "lost";
 export type Mode = "weapon" | StructureKind;
@@ -126,6 +126,9 @@ export class DefenseEngine {
   private cellMat = new THREE.Matrix4();
   /** left-hand energy shield (VR): raised while the free left hand holds grip */
   private handShield: THREE.Mesh;
+  /** repair beam target + time to send (guests batch it) */
+  private repairTarget: Structure | null = null;
+  private repairSend = 0;
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -998,6 +1001,36 @@ export class DefenseEngine {
       else if (this.mode !== "weapon" && cell) this.placeAt(cell.gx, cell.gz, ok);
     }
 
+    // 2b) repair beam: free right hand (blaster holstered) aimed at a hurt defense
+    this.repairTarget = null;
+    if (this.holstered.right && this.mode === "weapon" && !hover && p.alive) {
+      let bestD = REPAIR.range;
+      for (const st of this.world.structures) {
+        if (!st.alive || st.hp >= st.maxHp) continue;
+        const c = this.vB.set(st.pos.x, 0.8, st.pos.z);
+        const to = c.clone().sub(origin);
+        const along = to.dot(dir);
+        if (along < 0 || along > bestD) continue;
+        if (to.addScaledVector(dir, -along).length() > 0.9) continue;
+        bestD = along;
+        this.repairTarget = st;
+      }
+      if (this.repairTarget && this.fireHeld) {
+        const st = this.repairTarget;
+        const at = new THREE.Vector3(st.pos.x, 0.8, st.pos.z);
+        this.fx.beam(origin, at, 0x60ff90, 0.04, 0.06);
+        if (Math.random() < 0.5) this.fx.burst(at, 2, 0x80ffb0, 1.5, 0.3);
+        if (this.inVR && Math.random() < 0.3) this.vr.pulse("right", 0.15, 20);
+        if (this.isGuest) {
+          this.repairSend += dt;
+          if (this.repairSend > 0.1) {
+            this.net!.send({ t: "repair", id: st.id, dt: Math.round(this.repairSend * 100) / 100 });
+            this.repairSend = 0;
+          }
+        } else this.world.repair(this.myId, st.id, dt);
+      }
+    }
+
     // 3) shooting
     if (this.mode === "weapon" && this.fireHeld && !this.holstered.right && !hover && p.alive && this.fireCd <= 0 && this.overheatT <= 0) {
       const rate = this.scatter ? SCATTER.rate : BLASTER.rate;
@@ -1014,6 +1047,8 @@ export class DefenseEngine {
         ? null
         : p.carrying
           ? `${this.inVR ? "[TRIGGER]" : "[CLICK]"} SET DOWN THE ${STRUCTURES[p.carrying.kind].name}`
+        : this.repairTarget
+          ? `[TRIGGER] REPAIR ${STRUCTURES[this.repairTarget.kind].name} — ${Math.round((this.repairTarget.hp / this.repairTarget.maxHp) * 100)}%`
         : this.grabTarget
           ? this.inVR ? `[GRIP] MOVE ${grabName}` : `[E] MOVE ${grabName}`
         : this.grabBlocked
@@ -1509,6 +1544,9 @@ export class DefenseEngine {
         break;
       case "buyg":
         w.buyGrenades(from);
+        break;
+      case "repair":
+        w.repair(from, m.id, m.dt);
         break;
       case "pickup": {
         const st = w.structures.find((x) => x.id === m.id && x.alive);

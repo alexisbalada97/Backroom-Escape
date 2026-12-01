@@ -2,7 +2,7 @@ import * as THREE from "three";
 import {
   CELL, GRID, HALF, CORE_HP, START_SCRAP, BUILD_TIME, WAVE_BONUS_BASE, WAVE_BONUS_PER,
   ENEMIES, EnemyDef, EnemyKind, HP_SCALE_PER_WAVE, WAVES, STRUCTURES, StructureKind,
-  TURRET, TESLA, SHIELD, SENTRY, RAILGUN, MINE, GRENADE, BOLT, POD, BOMBER, OVERCHARGE, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
+  TURRET, TESLA, SHIELD, SENTRY, RAILGUN, MINE, GRENADE, BOLT, POD, BOMBER, OVERCHARGE, REPAIR, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
   teamScale,
 } from "./config";
 
@@ -1091,6 +1091,19 @@ export class World {
     if (p.grenades <= 0) return false;
     p.grenades--;
     this.projectiles.push({ id: this.nextId++, kind: "grenade", pos: pos.clone(), vel: vel.clone(), life: GRENADE.fuse, alive: true });
+    return true;
+  }
+
+  /** repair beam: heal a defense for scrap (stops when the wallet is empty) */
+  repair(who: number, id: number, dt: number): boolean {
+    const p = this.player(who);
+    const st = this.structures.find((x) => x.id === id && x.alive);
+    if (!st || st.hp >= st.maxHp || !p.alive) return false;
+    const want = Math.min(st.maxHp - st.hp, REPAIR.rate * Math.min(dt, 0.25));
+    const afford = Math.min(want, p.scrap / REPAIR.costPerHp);
+    if (afford <= 0) return false;
+    st.hp += afford;
+    p.scrap -= afford * REPAIR.costPerHp;
     return true;
   }
 

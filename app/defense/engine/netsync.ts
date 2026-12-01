@@ -76,6 +76,7 @@ export type TDMsg =
   | { t: "pickup"; id: number }
   | { t: "throw"; p: number[]; v: number[] }
   | { t: "buyg" }
+  | { t: "repair"; id: number; dt: number }
   | { t: "res"; ok: boolean; what: "buy" | "place" | "pickup"; kind: StructureKind }
   | { t: "left"; id: number };
 
