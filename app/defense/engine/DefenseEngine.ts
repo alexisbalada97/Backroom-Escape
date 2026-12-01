@@ -149,6 +149,8 @@ export class DefenseEngine {
   private quality = 0;
   private frameAcc = 0;
   private frameN = 0;
+  /** seconds into the VR session we check whether you're sitting down */
+  private seatedCheck = -1;
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -652,6 +654,7 @@ export class DefenseEngine {
     this.renderer.toneMappingExposure = 1.1;
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.bodyYaw = this.yaw;
+    this.seatedCheck = 3;
     this.toast("TRIGGER FIRE · SWING LEFT HAND · Y = GRENADE · GRIP AT HIP = HOLSTER · GRIP ON A HANDLE = MOVE IT · DUCK THE GREEN BOLTS", 8);
   }
 
@@ -691,6 +694,7 @@ export class DefenseEngine {
     this.attractCamera();
     this.updateTutorial(dt);
     this.updateQuality(dt);
+    this.checkSeated(dt);
     // robots ignore me while I'm still in the menu / after the run
     this.me.present = this.state === "playing" || this.state === "paused";
 
@@ -1264,6 +1268,17 @@ export class DefenseEngine {
    * Quest frame budget is ~13.9 ms (72 Hz). If frames keep running long,
    * shed the prettiest, least useful things first.
    */
+  /** a few seconds into the session: eyes under 1.3 m → you're probably seated */
+  private checkSeated(dt: number) {
+    if (this.seatedCheck < 0 || !this.inVR) return;
+    this.seatedCheck -= dt;
+    if (this.seatedCheck > 0) return;
+    this.seatedCheck = -1;
+    if (!this.settings.seated && this.camera.position.y < 1.3) {
+      this.vr.hud.show(["PLAYING SEATED?", "TURN ON SEATED MODE ON THE SCREEN", "NEXT TO THE YELLOW TERMINAL"], 7);
+    }
+  }
+
   private updateQuality(dt: number) {
     if (!this.inVR || this.quality >= 3) return;
     this.frameAcc += dt;
