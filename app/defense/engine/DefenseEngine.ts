@@ -131,6 +131,9 @@ export class DefenseEngine {
   /** repair beam target + time to send (guests batch it) */
   private repairTarget: Structure | null = null;
   private repairSend = 0;
+  /** extra rotation for the defense being placed (VR: right stick up/down) */
+  private placeTurn = 0;
+  private turnArmed = true;
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -812,6 +815,13 @@ export class DefenseEngine {
     if (hands.right.aDown) this.cycleMode();
     if (hands.right.bDown && this.mode !== "weapon") this.setMode("weapon");
     if (hands.right.stickDown) this.toggleScatter();
+    // build mode: flick the right stick up/down to rotate what you're placing
+    const ry = hands.right.stickY;
+    if (this.mode !== "weapon" && this.turnArmed && Math.abs(ry) > 0.7) {
+      this.placeTurn += ry < 0 ? Math.PI / 4 : -Math.PI / 4;
+      this.turnArmed = false;
+      this.vr.pulse("right", 0.25, 25);
+    } else if (Math.abs(ry) < 0.3) this.turnArmed = true;
     if (hands.left.aDown) this.doShop({ t: "wave" }); // X
     // Y: arm a grenade in the left hand (puts the baton away)
     if (hands.left.bDown && !this.grenadeArmed) {
@@ -1056,7 +1066,7 @@ export class DefenseEngine {
         : this.grabBlocked
           ? "HOLSTER IT (GRIP AT YOUR HIP) TO FREE THAT HAND"
         : this.mode !== "weapon"
-          ? `${this.inVR ? "[TRIGGER]" : "[CLICK]"} PLACE ${STRUCTURES[this.mode].name} ×${this.me.inventory[this.mode]} · ${this.inVR ? "[B]" : "[X]"} CANCEL`
+          ? `${this.inVR ? "[TRIGGER]" : "[CLICK]"} PLACE ${STRUCTURES[this.mode].name} ×${this.me.inventory[this.mode]} · ${this.inVR ? "R-STICK ↕ ROTATE · [B]" : "[X]"} CANCEL`
           : nearShop
             ? this.inVR ? "POINT AT THE TERMINAL + TRIGGER TO BUY" : "AIM AT THE TERMINAL AND CLICK — OR PRESS 1-4"
             : null;
@@ -1286,7 +1296,7 @@ export class DefenseEngine {
     const p = this.me.pos;
     const dx = cellX(gx) - p.x, dz = cellZ(gz) - p.z;
     // snap to 45° so lines and arcs are easy to read
-    const yaw = Math.atan2(dx, dz);
+    const yaw = Math.atan2(dx, dz) + this.placeTurn;
     return Math.round(yaw / (Math.PI / 4)) * (Math.PI / 4);
   }
 
