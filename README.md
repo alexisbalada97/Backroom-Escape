@@ -70,9 +70,13 @@ In VR you need a free hand to grab, which is what the holsters are for.
 | Sentry | Fast, but only turns ±90° from where it faces (arc painted on the floor). |
 | Railgun | Never turns: fires one piercing shot down its line (line painted on the floor). |
 | Mine | Robots walk over it; one big blast. |
+| Cryo | Slows every robot within 5 m to 45% — pairs with railguns and mines. |
 
 Defenses face the way you point when you place them (away from you,
-snapped to 45°).
+snapped to 45°); in VR, flick the right stick up/down in build mode to
+rotate the preview by 45° steps. Drones also shoot at players within
+12 m. In VR, incoming bolts whizz past your head from their direction
+and a hit buzzes the controller on the side it came from.
 
 | Gadget (VR) | How |
 | --- | --- |
