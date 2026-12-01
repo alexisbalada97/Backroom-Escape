@@ -75,6 +75,8 @@ export interface TDCallbacks {
   onStats: (s: TDStats) => void;
   /** a blaster/baton hit landed ("kill" if it finished the robot) */
   onHitMarker?: (kind: "hit" | "kill") => void;
+  /** big centre-screen announcement (wave start / clear) */
+  onBanner?: (title: string, sub: string, tone: "alert" | "good") => void;
 }
 
 const EYE = 1.7;
@@ -1205,12 +1207,20 @@ export class DefenseEngine {
         break;
       case "waveStart":
         this.audio.play("waveStart");
-        this.toast(`WAVE ${ev.wave}/${WAVES.length}${ev.wave === WAVES.length ? " — THE TITAN IS COMING" : ""}`, 4);
+        this.cb.onBanner?.(
+          ev.wave === WAVES.length ? "FINAL WAVE" : `WAVE ${ev.wave}`,
+          ev.wave === WAVES.length ? "THE TITAN IS COMING" : "MACHINES INBOUND",
+          "alert",
+        );
+        // desktop gets the big banner; the headset gets it on the message strip
+        if (this.inVR) this.vr.hud.show([`WAVE ${ev.wave}/${WAVES.length}`, ev.wave === WAVES.length ? "THE TITAN IS COMING" : "MACHINES INBOUND"], 4);
         break;
       case "waveClear":
         this.audio.play("waveClear");
+        if (ev.wave < WAVES.length) this.cb.onBanner?.(`WAVE ${ev.wave} CLEARED`, `+${ev.bonus} SCRAP`, "good");
         if (ev.wave < WAVES.length) {
-          this.toast(`WAVE ${ev.wave} CLEARED · +${ev.bonus} SCRAP EACH · ${BUILD_TIME}s TO BUILD`, 4);
+          if (this.inVR) this.vr.hud.show([`WAVE ${ev.wave} CLEARED`, `+${ev.bonus} SCRAP EACH · ${BUILD_TIME}s TO BUILD`], 4);
+          else this.cb.onToast(`${BUILD_TIME}s TO BUILD — [N] TO START EARLY`);
         }
         break;
       case "won":

@@ -24,6 +24,7 @@ export default function DefenseShell() {
   const [hud, setHud] = useState<TDHud | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [stats, setStats] = useState<TDStats | null>(null);
+  const [banner, setBanner] = useState<{ title: string; sub: string; tone: "alert" | "good"; key: number } | null>(null);
   const vr = useVRSupport();
   const touchOnly = useTouchOnly();
 
@@ -48,6 +49,7 @@ export default function DefenseShell() {
     onHud: (h) => setHud(h),
     onToast: (m) => setToast(m),
     onStats: (s) => setStats(s),
+    onBanner: (title, sub, tone) => setBanner({ title, sub, tone, key: Date.now() }),
     onHitMarker: (k) => {
       // drive the marker straight on the DOM: 6 shots a second shouldn't re-render React
       const el = document.getElementById("td-hitmarker");
@@ -68,6 +70,12 @@ export default function DefenseShell() {
       e.start();
     }
   }, []);
+
+  useEffect(() => {
+    if (!banner) return;
+    const id = setTimeout(() => setBanner(null), 2800);
+    return () => clearTimeout(id);
+  }, [banner]);
 
   useEffect(() => {
     if (!toast) return;
@@ -148,12 +156,28 @@ export default function DefenseShell() {
       <DefenseCanvas key={runId} callbacksRef={cbRef} onReady={onReady} net={inRun ? net : null} />
 
       {toast && (
-        <div className={`${font} pointer-events-none absolute left-1/2 top-[9%] z-20 -translate-x-1/2 border border-cyan-300/25 bg-black/75 px-5 py-2 text-center text-[12px] text-cyan-100`}>
+        <div className={`${font} pointer-events-none absolute left-1/2 top-[17%] z-20 -translate-x-1/2 border border-cyan-300/25 bg-black/75 px-5 py-2 text-center text-[12px] text-cyan-100`}>
           {toast}
         </div>
       )}
 
       {state === "playing" && hud && <Hud hud={hud} />}
+
+      {state === "playing" && banner && (
+        <div key={banner.key} className="td-banner pointer-events-none absolute inset-x-0 top-[30%] flex flex-col items-center">
+          <div
+            className={`${font} w-full py-4 text-center ${banner.tone === "alert" ? "bg-gradient-to-r from-transparent via-red-900/55 to-transparent" : "bg-gradient-to-r from-transparent via-cyan-900/50 to-transparent"}`}
+          >
+            <div
+              className={`text-5xl font-bold tracking-[0.35em] ${banner.tone === "alert" ? "text-red-200" : "text-cyan-100"}`}
+              style={{ textShadow: banner.tone === "alert" ? "0 0 30px rgba(255,60,40,0.7)" : "0 0 30px rgba(64,224,255,0.7)" }}
+            >
+              {banner.title}
+            </div>
+            <div className={`mt-2 text-[12px] tracking-[0.5em] ${banner.tone === "alert" ? "text-red-200/75" : "text-amber-200/85"}`}>{banner.sub}</div>
+          </div>
+        </div>
+      )}
 
       {state === "idle" && view === "online" && !net && (
         <Panel>

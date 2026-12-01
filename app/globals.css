@@ -163,3 +163,14 @@ body {
   55%, 85% { transform: rotate(90deg); }
   100% { transform: rotate(90deg); }
 }
+
+/* Reactor Siege: wave banner sweeps in, holds, fades */
+.td-banner {
+  animation: td-banner 2.8s ease-out forwards;
+}
+@keyframes td-banner {
+  0% { opacity: 0; transform: scaleX(0.6); letter-spacing: 0.6em; }
+  12% { opacity: 1; transform: scaleX(1); }
+  80% { opacity: 1; }
+  100% { opacity: 0; }
+}

@@ -19,7 +19,6 @@ const PANEL_W = 1.15, PANEL_H = (PANEL_W * H) / W;
 const ROWS = SHOP_ORDER.map((kind, i) => ({ kind, x: 40, y: 110 + i * 112, w: W - 80, h: 96 }));
 const WAVE_BTN = { x: 40, y: 568, w: W - 80, h: 84 };
 
-const ICON: Record<StructureKind, string> = { barricade: "▤", turret: "◎", tesla: "ϟ", shield: "◠" };
 
 /**
  * The supply terminal's screen: a real object in the world that you aim at
@@ -75,73 +74,133 @@ export class ShopPanel {
 
   private draw(v: ShopView, hk: string) {
     const g = this.canvas.getContext("2d")!;
-    g.fillStyle = "#07131a";
+    const bg = g.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, "#081923");
+    bg.addColorStop(1, "#040b10");
+    g.fillStyle = bg;
     g.fillRect(0, 0, W, H);
-    // scanlines
-    g.fillStyle = "rgba(80,200,255,0.03)";
+    g.fillStyle = "rgba(80,200,255,0.035)";
     for (let y = 0; y < H; y += 4) g.fillRect(0, y, W, 1);
 
+    // header
     g.textBaseline = "middle";
     g.fillStyle = "#e8c040";
+    g.fillRect(40, 84, 220, 4);
     g.font = "bold 44px monospace";
     g.textAlign = "left";
-    g.fillText("SUPPLY TERMINAL", 40, 52);
+    g.shadowColor = "rgba(232,192,64,0.6)";
+    g.shadowBlur = 12;
+    g.fillText("SUPPLY TERMINAL", 40, 50);
     g.textAlign = "right";
-    g.fillStyle = "#f0d070";
-    g.fillText(`${v.scrap} SCRAP`, W - 40, 52);
+    g.fillStyle = "#ffd76a";
+    g.fillText(`◆ ${v.scrap}`, W - 40, 50);
+    g.shadowBlur = 0;
 
     for (const r of ROWS) {
       const def = STRUCTURES[r.kind];
       const afford = v.scrap >= def.cost;
       const hot = hk === r.kind;
-      g.fillStyle = hot ? "rgba(232,192,64,0.28)" : "rgba(255,255,255,0.05)";
-      g.fillRect(r.x, r.y, r.w, r.h);
+      clipped(g, r.x, r.y, r.w, r.h, 16);
+      g.fillStyle = hot ? "rgba(232,192,64,0.22)" : "rgba(120,200,255,0.05)";
+      g.fill();
       g.strokeStyle = hot ? "#e8c040" : "rgba(120,200,255,0.25)";
       g.lineWidth = hot ? 4 : 2;
-      g.strokeRect(r.x, r.y, r.w, r.h);
+      g.stroke();
+      // icon tile
+      clipped(g, r.x + 14, r.y + 12, 72, 72, 10);
+      g.fillStyle = afford ? "rgba(64,224,255,0.12)" : "rgba(255,255,255,0.04)";
+      g.fill();
+      drawIcon(g, r.kind, r.x + 50, r.y + 48, afford ? "#bfe9ff" : "#4c5d66");
       g.textAlign = "left";
-      g.fillStyle = afford ? "#bfe9ff" : "#5d7380";
-      g.font = "bold 52px monospace";
-      g.fillText(ICON[r.kind], r.x + 22, r.y + r.h / 2);
+      g.fillStyle = afford ? "#e8f8ff" : "#5d7380";
       g.font = "bold 38px monospace";
-      g.fillText(def.name, r.x + 100, r.y + 32);
+      g.fillText(def.name, r.x + 108, r.y + 32);
       g.font = "26px monospace";
-      g.fillStyle = afford ? "rgba(191,233,255,0.7)" : "#4c5d66";
-      g.fillText(def.blurb, r.x + 100, r.y + 70);
+      g.fillStyle = afford ? "rgba(191,233,255,0.65)" : "#4c5d66";
+      g.fillText(def.blurb, r.x + 108, r.y + 70);
       g.textAlign = "right";
-      g.font = "bold 38px monospace";
-      g.fillStyle = afford ? "#f0d070" : "#8a4040";
+      g.font = "bold 40px monospace";
+      g.fillStyle = afford ? "#ffd76a" : "#8a4040";
       g.fillText(`${def.cost}`, r.x + r.w - 24, r.y + 32);
-      g.font = "24px monospace";
+      g.font = "22px monospace";
       g.fillStyle = "rgba(191,233,255,0.6)";
-      g.fillText(v.inventory[r.kind] ? `CARRYING ${v.inventory[r.kind]}` : "", r.x + r.w - 24, r.y + 70);
+      g.fillText(v.inventory[r.kind] ? `IN BAG ×${v.inventory[r.kind]}` : afford ? "" : "NEED SCRAP", r.x + r.w - 24, r.y + 70);
     }
 
     const canStart = v.phase === "ready" || v.phase === "build";
     const hot = hk === "wave";
-    g.fillStyle = canStart ? (hot ? "rgba(255,80,60,0.4)" : "rgba(255,80,60,0.15)") : "rgba(255,255,255,0.04)";
-    g.fillRect(WAVE_BTN.x, WAVE_BTN.y, WAVE_BTN.w, WAVE_BTN.h);
-    g.strokeStyle = canStart ? (hot ? "#ff7060" : "rgba(255,112,96,0.5)") : "rgba(255,255,255,0.1)";
+    clipped(g, WAVE_BTN.x, WAVE_BTN.y, WAVE_BTN.w, WAVE_BTN.h, 18);
+    g.fillStyle = canStart ? (hot ? "rgba(255,80,60,0.42)" : "rgba(255,80,60,0.16)") : "rgba(255,255,255,0.04)";
+    g.fill();
+    g.strokeStyle = canStart ? (hot ? "#ff7060" : "rgba(255,112,96,0.55)") : "rgba(255,255,255,0.1)";
     g.lineWidth = hot ? 4 : 2;
-    g.strokeRect(WAVE_BTN.x, WAVE_BTN.y, WAVE_BTN.w, WAVE_BTN.h);
+    g.stroke();
     g.textAlign = "center";
     g.font = "bold 40px monospace";
-    g.fillStyle = canStart ? "#ffb0a0" : "#556";
+    g.fillStyle = canStart ? "#ffc0b0" : "#556";
+    if (canStart) {
+      g.shadowColor = "rgba(255,80,60,0.7)";
+      g.shadowBlur = hot ? 16 : 6;
+    }
     g.fillText(
-      canStart ? (v.phase === "ready" ? "START WAVE 1" : `START WAVE ${v.wave + 1} NOW`) : "WAVE IN PROGRESS",
+      canStart ? (v.phase === "ready" ? "▶ START WAVE 1" : `▶ START WAVE ${v.wave + 1} NOW`) : "WAVE IN PROGRESS",
       W / 2,
       WAVE_BTN.y + WAVE_BTN.h / 2,
     );
+    g.shadowBlur = 0;
 
     if (!v.near) {
-      g.fillStyle = "rgba(0,0,0,0.6)";
-      g.fillRect(0, 90, W, ROWS[3].y + ROWS[3].h - 90);
+      g.fillStyle = "rgba(0,0,0,0.65)";
+      g.fillRect(0, 96, W, ROWS[3].y + ROWS[3].h - 96);
       g.fillStyle = "#e8c040";
       g.font = "bold 40px monospace";
       g.fillText("STEP INTO THE YELLOW RING", W / 2, 330);
     }
     this.tex.needsUpdate = true;
   }
+}
+
+function clipped(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, c: number) {
+  g.beginPath();
+  g.moveTo(x + c, y);
+  g.lineTo(x + w, y);
+  g.lineTo(x + w, y + h - c);
+  g.lineTo(x + w - c, y + h);
+  g.lineTo(x, y + h);
+  g.lineTo(x, y + c);
+  g.closePath();
+}
+
+/** tiny vector pictograms of each defense */
+function drawIcon(g: CanvasRenderingContext2D, kind: StructureKind, cx: number, cy: number, col: string) {
+  g.save();
+  g.translate(cx, cy);
+  g.strokeStyle = col;
+  g.fillStyle = col;
+  g.lineWidth = 4;
+  g.lineJoin = "round";
+  if (kind === "barricade") {
+    g.strokeRect(-24, -6, 48, 22);
+    for (let i = 0; i < 4; i++) {
+      g.beginPath();
+      g.moveTo(-18 + i * 12, -6); g.lineTo(-15 + i * 12, -22); g.lineTo(-12 + i * 12, -6);
+      g.fill();
+    }
+  } else if (kind === "turret") {
+    g.strokeRect(-14, -14, 28, 20);
+    g.fillRect(14, -10, 16, 4);
+    g.fillRect(14, -2, 16, 4);
+    g.beginPath(); g.moveTo(-18, 22); g.lineTo(0, 6); g.lineTo(18, 22); g.stroke();
+  } else if (kind === "tesla") {
+    g.beginPath(); g.ellipse(0, -18, 16, 6, 0, 0, Math.PI * 2); g.stroke();
+    g.strokeRect(-5, -12, 10, 30);
+    g.beginPath(); g.moveTo(-26, -24); g.lineTo(-16, -14); g.lineTo(-22, -10); g.lineTo(-12, 0); g.stroke();
+    g.beginPath(); g.moveTo(26, -24); g.lineTo(16, -14); g.lineTo(22, -10); g.lineTo(12, 0); g.stroke();
+  } else {
+    g.beginPath(); g.arc(0, 14, 26, Math.PI, 0); g.stroke();
+    g.beginPath(); g.moveTo(0, -8); g.lineTo(8, 4); g.lineTo(0, 16); g.lineTo(-8, 4); g.closePath(); g.fill();
+  }
+  g.restore();
 }
 
 function inRect(x: number, y: number, r: { x: number; y: number; w: number; h: number }) {
