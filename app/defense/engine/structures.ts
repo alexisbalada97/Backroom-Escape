@@ -348,13 +348,45 @@ export class StructureRenderer {
   }
 }
 
-/** Translucent preview of what you're about to build, green/red. */
+/** placement hologram: rim glow, rising scanlines, a little flicker */
+function hologram(color: number) {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    fog: false,
+    uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color(color) } },
+    vertexShader: /* glsl */ `
+      varying vec3 vN; varying vec3 vView; varying float vY;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vY = wp.y;
+        vN = normalize(mat3(modelMatrix) * normal);
+        vView = normalize(cameraPosition - wp.xyz);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform float uTime; uniform vec3 uColor;
+      varying vec3 vN; varying vec3 vView; varying float vY;
+      void main() {
+        float rim = pow(1.0 - abs(dot(normalize(vN), normalize(vView))), 2.0);
+        float lines = step(0.5, fract(vY * 18.0 - uTime * 2.0)) * 0.07;
+        float flicker = 0.85 + 0.15 * sin(uTime * 37.0) * sin(uTime * 13.0);
+        // additive and overlapping parts add up — keep each one faint
+        float a = (0.025 + rim * 0.3 + lines) * flicker;
+        gl_FragColor = vec4(uColor * a, 1.0);
+      }`,
+  });
+}
+
+/** Translucent preview of what you're about to build, cyan/red hologram. */
 export class Ghost {
   readonly root = new THREE.Group();
   private kind: StructureKind | null = null;
   private model: THREE.Group | null = null;
-  private okMat = new THREE.MeshBasicMaterial({ color: 0x50ff90, transparent: true, opacity: 0.35, depthWrite: false });
-  private badMat = new THREE.MeshBasicMaterial({ color: 0xff4040, transparent: true, opacity: 0.35, depthWrite: false });
+  private okMat = hologram(0x40e8ff);
+  private badMat = hologram(0xff4030);
   private cell: THREE.Mesh;
   private ok = true;
 
@@ -392,5 +424,8 @@ export class Ghost {
     this.root.position.set(x, 0, z);
     this.root.rotation.y = facingAt(x, z);
     this.root.visible = true;
+    const t = performance.now() / 1000;
+    this.okMat.uniforms.uTime.value = t;
+    this.badMat.uniforms.uTime.value = t;
   }
 }

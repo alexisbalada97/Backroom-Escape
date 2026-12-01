@@ -124,7 +124,10 @@ export class Effects {
 
   tracer(from: THREE.Vector3, to: THREE.Vector3, kind: "turret" | "drone" | "player") {
     if (kind === "player") this.beam(from, to, 0x60f0ff, 0.035, 0.09);
-    else if (kind === "turret") this.beam(from, to, 0xffd070, 0.03, 0.06);
+    else if (kind === "turret") {
+      this.beam(from, to, 0xffd070, 0.03, 0.06);
+      this.burst(from, 2, 0xffe0a0, 1.2, 0.08, 0.09); // muzzle flash
+    }
     else this.beam(from, to, 0xff4030, 0.04, 0.12);
     this.burst(to, 3, kind === "drone" ? 0xff5030 : 0xffd080, 2.5, 0.25);
   }
