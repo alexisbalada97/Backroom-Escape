@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { VRRig } from "../../shared/vr";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import {
   BATON, BLASTER, SHOP_ORDER, SPRINT_SPEED, STRUCTURES, StructureKind, WALK_SPEED, WAVES,
   CORE_HP, PLAYER_HP, BUILD_TIME,
@@ -15,6 +16,7 @@ import { StructureRenderer, Ghost } from "./structures";
 import { Effects } from "./fx";
 import { DefenseAudio } from "./audio";
 import { ShopPanel, ShopAction } from "./shop";
+import { buildSky, buildBeams, Embers, PostFX, bakeEnvironment } from "./atmosphere";
 
 export type TDState = "idle" | "playing" | "paused" | "won" | "lost";
 export type Mode = "weapon" | StructureKind;
@@ -99,6 +101,10 @@ export class DefenseEngine {
   private audio = new DefenseAudio();
   private shop: ShopPanel;
   private vr: VRRig;
+  private post: PostFX;
+  /** muzzle flash light (desktop only — a per-pixel light costs double in VR) */
+  private flash = new THREE.PointLight(0x9fe8ff, 0, 8, 2);
+  private embers: Embers;
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -200,12 +206,18 @@ export class DefenseEngine {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
 
-    this.camera = new THREE.PerspectiveCamera(75, w / h, 0.05, 160);
+    this.camera = new THREE.PerspectiveCamera(75, w / h, 0.05, 400);
     this.camera.rotation.order = "YXZ";
     this.scene.add(this.camera);
     this.scene.add(this.dolly);
 
     this.arena = buildArena(this.scene, this.world);
+    buildSky(this.scene);
+    bakeEnvironment(this.renderer, this.scene);
+    buildBeams(this.scene);
+    this.embers = new Embers(this.scene);
+    this.scene.add(this.flash);
+    this.post = new PostFX(this.renderer, this.scene, this.camera, w, h);
     this.arena.sun.castShadow = true;
     this.robots = new RobotRenderer(this.scene, true);
     this.structures = new StructureRenderer(this.scene, true);
@@ -442,6 +454,7 @@ export class DefenseEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    this.post.setSize(w, h, this.renderer.getPixelRatio());
   }
 
   /* --------------------------------- VR --------------------------------- */
@@ -542,6 +555,7 @@ export class DefenseEngine {
     this.vr.hud.setActive(true, this.scene);
     // shadows and the extra gate lights are the first things a Quest can't afford
     this.arena.sun.castShadow = false;
+    this.flash.visible = false;
     this.robots.setShadows(false);
     this.structures.setShadows(false);
     this.renderer.toneMappingExposure = 1.1;
@@ -558,6 +572,7 @@ export class DefenseEngine {
     this.attachFlat();
     this.vr.hud.setActive(false, this.scene);
     this.arena.sun.castShadow = true;
+    this.flash.visible = true;
     this.robots.setShadows(true);
     this.structures.setShadows(true);
     this.renderer.toneMappingExposure = 1.1;
@@ -580,6 +595,7 @@ export class DefenseEngine {
       else this.updateFlat(dt);
       this.updateWeapons(dt);
     }
+    this.attractCamera();
     // robots ignore me while I'm still in the menu / after the run
     this.me.present = this.state === "playing" || this.state === "paused";
 
@@ -621,8 +637,34 @@ export class DefenseEngine {
       this.vrExitTimer -= dt;
       if (this.vrExitTimer <= 0) this.vr.exit();
     }
-    this.renderer.render(this.scene, this.camera);
+    this.embers.update(dt, this.elapsed);
+    this.flash.intensity = Math.max(0, this.flash.intensity - dt * 120);
+    if (this.renderer.xr.isPresenting) this.renderer.render(this.scene, this.camera);
+    else this.post.render(this.me.alive ? this.hurtFlash * 0.8 : 0.9);
   };
+
+  /**
+   * Menu / result screens: a slow crane shot circling the reactor instead
+   * of a camera parked at ground level with a floating gun in it.
+   */
+  private attractCamera() {
+    const attract = !this.inVR && (this.state === "idle" || this.state === "won" || this.state === "lost");
+    if (!attract) {
+      if (!this.inVR && this.wasAttract) {
+        this.wasAttract = false;
+        this.blaster.visible = !this.holstered.right;
+        this.baton.visible = !this.holstered.left;
+      }
+      return;
+    }
+    this.wasAttract = true;
+    this.blaster.visible = this.baton.visible = false;
+    const t = this.elapsed * 0.045 + 0.6;
+    const r = 21 + Math.sin(this.elapsed * 0.11) * 3;
+    this.camera.position.set(Math.sin(t) * r, 7.5 + Math.sin(this.elapsed * 0.07) * 1.5, Math.cos(t) * r);
+    this.camera.lookAt(0, 2.6, 0);
+  }
+  private wasAttract = false;
 
   /* ------------------------------ movement ------------------------------ */
 
@@ -857,6 +899,10 @@ export class DefenseEngine {
       }
     }
     this.fx.tracer(muzzle, end, "player");
+    if (!this.inVR) {
+      this.flash.position.copy(muzzle);
+      this.flash.intensity = 7;
+    }
     this.shareShot(muzzle, end);
     this.audio.play("blaster", undefined, 0.6);
     if (hit) {
@@ -1386,6 +1432,14 @@ export class DefenseEngine {
     this.arena.coreGlow.emissiveIntensity = 1.25 + Math.sin(this.elapsed * (2 + (1 - f) * 8)) * 0.3;
     this.arena.coreLight.color.copy(this.arena.coreGlow.emissive);
     this.arena.coreLight.intensity = w.phase === "lost" ? 0 : 22 + Math.sin(this.elapsed * 3) * 3;
+    this.arena.beamMat.uniforms.uTime.value = this.elapsed;
+    (this.arena.beamMat.uniforms.uColor.value as THREE.Color).copy(this.arena.coreGlow.emissive).multiplyScalar(w.phase === "lost" ? 0 : 1.1);
+    this.arena.beacon.rotation.y = this.elapsed * 4;
+    // gates strobe red while a wave is pouring through them
+    const strobe = w.phase === "wave" ? 0.5 + 0.5 * Math.max(0, Math.sin(this.elapsed * 7)) : 0.35;
+    this.arena.gateMat.emissiveIntensity = 0.6 + strobe * 2.2;
+    for (const l of this.arena.gateLights) l.intensity = 2 + strobe * 10;
+    (this.arena.beacon.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.5 + Math.max(0, Math.sin(this.elapsed * 8)) * 1.5;
     const bar = this.arena.coreBar;
     bar.scale.x = Math.max(0.001, f);
     (bar.material as THREE.MeshBasicMaterial).color.copy(this.arena.coreGlow.emissive);
@@ -1465,6 +1519,7 @@ export class DefenseEngine {
     this.detach?.();
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     this.vr.dispose();
+    this.post.dispose();
     this.audio.dispose();
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh;
@@ -1485,21 +1540,47 @@ export class DefenseEngine {
 
 function buildBlaster() {
   const root = new THREE.Group();
-  const body = new THREE.MeshStandardMaterial({ color: 0x2c3036, metalness: 0.7, roughness: 0.35 });
-  const trim = new THREE.MeshStandardMaterial({ color: 0xc9a227, metalness: 0.4, roughness: 0.5 });
+  const body = new THREE.MeshStandardMaterial({ color: 0x2b3036, metalness: 0.75, roughness: 0.32 });
+  const shell = new THREE.MeshStandardMaterial({ color: 0xd9dde2, metalness: 0.35, roughness: 0.45 });
+  const trim = new THREE.MeshStandardMaterial({ color: 0xc9a227, metalness: 0.5, roughness: 0.4 });
   const coil = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x40e0ff, emissiveIntensity: 1.1 });
-  const frame = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.09, 0.26), body);
-  frame.position.set(0, 0.03, -0.1);
-  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.14, 10).rotateX(Math.PI / 2), body);
-  barrel.position.set(0, 0.035, -0.27);
-  const cell = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.12, 10).rotateX(Math.PI / 2), coil);
-  cell.position.set(0, 0.085, -0.1);
-  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.12, 0.05), body);
+  const rb = (w: number, h: number, d: number, r: number) => new RoundedBoxGeometry(w, h, d, 2, r);
+  // receiver: dark core with a white upper shell
+  const frame = new THREE.Mesh(rb(0.058, 0.075, 0.27, 0.018), body);
+  frame.position.set(0, 0.025, -0.1);
+  const upper = new THREE.Mesh(rb(0.064, 0.04, 0.2, 0.016), shell);
+  upper.position.set(0, 0.075, -0.13);
+  // barrel with heat-sink fins and a glowing muzzle ring
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.02, 0.16, 12).rotateX(Math.PI / 2), body);
+  barrel.position.set(0, 0.035, -0.3);
+  root.add(frame, upper, barrel);
+  for (let i = 0; i < 4; i++) {
+    const fin = new THREE.Mesh(new THREE.CylinderGeometry(0.027, 0.027, 0.006, 12).rotateX(Math.PI / 2), body);
+    fin.position.set(0, 0.035, -0.25 - i * 0.022);
+    root.add(fin);
+  }
+  const muzzleRing = new THREE.Mesh(new THREE.TorusGeometry(0.02, 0.005, 6, 16), coil);
+  muzzleRing.position.set(0, 0.035, -0.38);
+  // exposed energy cell on the side (its color shows heat)
+  const cell = new THREE.Mesh(new THREE.CylinderGeometry(0.019, 0.019, 0.13, 12).rotateX(Math.PI / 2), coil);
+  cell.position.set(0.034, 0.025, -0.08);
+  const cellCage = new THREE.Mesh(rb(0.016, 0.05, 0.15, 0.006), body);
+  cellCage.position.set(0.045, 0.025, -0.08);
+  // holo sight
+  const sightPost = new THREE.Mesh(rb(0.02, 0.03, 0.03, 0.006), body);
+  sightPost.position.set(0, 0.105, -0.06);
+  const sight = new THREE.Mesh(new THREE.TorusGeometry(0.016, 0.003, 6, 18), coil);
+  sight.position.set(0, 0.13, -0.06);
+  // grip + trigger guard
+  const grip = new THREE.Mesh(rb(0.042, 0.12, 0.05, 0.014), body);
   grip.position.set(0, -0.045, 0.0);
   grip.rotation.x = 0.3;
-  const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.062, 0.015, 0.2), trim);
-  stripe.position.set(0, 0.0, -0.1);
-  root.add(frame, barrel, cell, grip, stripe);
+  const guard = new THREE.Mesh(new THREE.TorusGeometry(0.022, 0.004, 6, 12, Math.PI), body);
+  guard.rotation.set(0, Math.PI / 2, Math.PI);
+  guard.position.set(0, -0.01, -0.05);
+  const stripe = new THREE.Mesh(rb(0.066, 0.012, 0.16, 0.004), trim);
+  stripe.position.set(0, 0.052, -0.12);
+  root.add(muzzleRing, cell, cellCage, sightPost, sight, grip, guard, stripe);
   return { root, coil };
 }
 

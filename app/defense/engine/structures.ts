@@ -1,5 +1,9 @@
 import * as THREE from "three";
 import { facingAt, type Structure } from "./world";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+
+const rbox = (w: number, h: number, d: number, r = 0.04) =>
+  new RoundedBoxGeometry(w, h, d, 2, Math.min(r, w / 2.2, h / 2.2, d / 2.2));
 import { SHIELD, StructureKind } from "./config";
 
 /** Meshes for placed defenses, plus the placement ghost. */
@@ -36,13 +40,65 @@ function shadowed<T extends THREE.Object3D>(o: T, on: boolean): T {
   return o;
 }
 
+/**
+ * Energy dome: nearly invisible face-on, bright at the rim (fresnel), with a
+ * faint hex lattice and a scan line sweeping up. Standing inside it no
+ * longer paints the whole screen green.
+ */
+function shieldMaterial() {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    fog: false,
+    uniforms: { uTime: { value: 0 }, uCharge: { value: 1 }, uFlash: { value: 0 }, uInside: { value: 0 } },
+    vertexShader: /* glsl */ `
+      varying vec3 vN; varying vec3 vView; varying vec3 vLocal; varying float vDist;
+      void main() {
+        vLocal = position;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vDist = distance(cameraPosition, wp.xyz);
+        vN = normalize(mat3(modelMatrix) * normal);
+        vView = normalize(cameraPosition - wp.xyz);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: /* glsl */ `
+      uniform float uTime; uniform float uCharge; uniform float uFlash; uniform float uInside;
+      varying vec3 vN; varying vec3 vView; varying vec3 vLocal; varying float vDist;
+      float hexEdge(vec2 p) {
+        p *= 1.6;
+        vec2 r = vec2(1.0, 1.732);
+        vec2 h = r * 0.5;
+        vec2 a = mod(p, r) - h;
+        vec2 b = mod(p - h, r) - h;
+        vec2 g = dot(a, a) < dot(b, b) ? a : b;
+        vec2 q = abs(g);
+        float d = max(q.x * 0.866 + q.y * 0.5, q.y);
+        return smoothstep(0.42, 0.5, d);
+      }
+      void main() {
+        float rim = pow(1.0 - abs(dot(normalize(vN), normalize(vView))), 3.0);
+        vec2 uv = vec2(atan(vLocal.x, vLocal.z) * 2.5, vLocal.y);
+        float hex = hexEdge(uv);
+        float scan = smoothstep(0.25, 0.0, abs(fract(vLocal.y * 0.18 - uTime * 0.25) - 0.5) - 0.2);
+        float a = (rim * 0.26 + hex * 0.035 + scan * 0.04) * (0.25 + 0.75 * uCharge) + uFlash * (0.25 + rim);
+        // don't sear the view when you're standing right at the membrane
+        a *= smoothstep(0.6, 3.5, vDist);
+        // from inside you see the whole membrane at once: keep it to a whisper
+        a *= mix(1.0, 0.3, uInside);
+        gl_FragColor = vec4(vec3(0.3, 1.0, 0.7) * a, 1.0);
+      }`,
+  });
+}
+
 export function buildModel(kind: StructureKind): { root: THREE.Group; head?: THREE.Object3D; glow?: THREE.MeshStandardMaterial; dome?: THREE.Mesh } {
   const root = new THREE.Group();
   if (kind === "barricade") {
     // jersey barrier + a rack of steel spikes
-    const base = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.35, 1.0), concrete);
+    const base = new THREE.Mesh(rbox(1.4, 0.35, 1.0, 0.06), concrete);
     base.position.y = 0.175;
-    const mid = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.75, 0.55), concrete);
+    const mid = new THREE.Mesh(rbox(1.4, 0.75, 0.55, 0.06), concrete);
     mid.position.y = 0.72;
     const stripe = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.12, 0.57), hazard);
     stripe.position.y = 0.95;
@@ -55,23 +111,46 @@ export function buildModel(kind: StructureKind): { root: THREE.Group; head?: THR
     return { root };
   }
   if (kind === "turret") {
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.7, 0.5, 8), dark);
-    base.position.y = 0.25;
-    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 0.7, 8), steel);
+    // tripod-style base on a hex plinth
+    const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.62, 0.72, 0.22, 6), dark);
+    plinth.position.y = 0.11;
+    root.add(plinth);
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2 + Math.PI / 6;
+      const leg = new THREE.Mesh(rbox(0.12, 0.55, 0.5, 0.04), steel);
+      leg.position.set(Math.sin(a) * 0.38, 0.45, Math.cos(a) * 0.38);
+      leg.rotation.set(0, a, 0);
+      leg.rotateX(-0.35);
+      root.add(leg);
+    }
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.26, 0.05, 8, 20), hazard);
+    ring.rotation.x = Math.PI / 2;
+    ring.position.y = 0.95;
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 0.6, 12), dark);
     post.position.y = 0.85;
-    root.add(base, post);
+    root.add(ring, post);
+
     const head = new THREE.Group();
-    head.position.y = 1.35;
-    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.42, 0.7), steel);
-    const glow = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x30e0ff, emissiveIntensity: 1.4 });
-    const sensor = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.07, 0.04), glow);
-    sensor.position.set(0, 0.08, 0.36);
-    head.add(housing, sensor);
+    head.position.y = 1.32;
+    const housing = new THREE.Mesh(rbox(0.66, 0.4, 0.72, 0.1), steel);
+    const cheekL = new THREE.Mesh(rbox(0.14, 0.34, 0.5, 0.05), dark);
+    cheekL.position.set(-0.38, -0.02, 0.02);
+    const cheekR = cheekL.clone();
+    cheekR.position.x = 0.38;
+    const glow = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x30e0ff, emissiveIntensity: 1.8 });
+    const sensor = new THREE.Mesh(rbox(0.34, 0.08, 0.05, 0.02), glow);
+    sensor.position.set(0, 0.1, 0.37);
+    const ammo = new THREE.Mesh(rbox(0.22, 0.2, 0.36, 0.04), hazard);
+    ammo.position.set(0.4, -0.12, -0.12);
+    head.add(housing, cheekL, cheekR, sensor, ammo);
     for (const sx of [-0.13, 0.13]) {
-      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.75, 8), dark);
-      barrel.rotation.x = Math.PI / 2;
-      barrel.position.set(sx, -0.05, 0.62);
-      head.add(barrel);
+      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.05, 0.8, 10).rotateX(Math.PI / 2), dark);
+      barrel.position.set(sx, -0.05, 0.66);
+      const shroud = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 0.28, 10).rotateX(Math.PI / 2), steel);
+      shroud.position.set(sx, -0.05, 0.42);
+      const tip = new THREE.Mesh(new THREE.TorusGeometry(0.05, 0.015, 6, 12), glow);
+      tip.position.set(sx, -0.05, 1.06);
+      head.add(barrel, shroud, tip);
     }
     root.add(head);
     return { root, head, glow };
@@ -106,10 +185,7 @@ export function buildModel(kind: StructureKind): { root: THREE.Group; head?: THR
   root.add(base, emitter, ring);
   const dome = new THREE.Mesh(
     new THREE.SphereGeometry(SHIELD.radius, 28, 14, 0, Math.PI * 2, 0, Math.PI / 2),
-    new THREE.MeshBasicMaterial({
-      color: 0x50ffb0, transparent: true, opacity: 0.08, side: THREE.DoubleSide,
-      depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
-    }),
+    shieldMaterial(),
   );
   root.add(dome);
   return { root, glow, dome };
@@ -168,9 +244,12 @@ class StructureView {
     if (this.dome) {
       this.domeFlash = Math.max(0, this.domeFlash - dt * 3);
       const charge = s.pool / SHIELD.pool;
-      const mat = this.dome.material as THREE.MeshBasicMaterial;
+      const u = (this.dome.material as THREE.ShaderMaterial).uniforms;
       this.dome.visible = charge > 0.01;
-      mat.opacity = 0.035 + charge * 0.05 + this.domeFlash * 0.18 + Math.sin(time * 3) * 0.008;
+      u.uTime.value = time;
+      u.uCharge.value = charge;
+      u.uFlash.value = this.domeFlash;
+      u.uInside.value = Math.hypot(camPos.x - s.pos.x, camPos.z - s.pos.z) < SHIELD.radius ? 1 : 0;
     }
     const f = s.hp / s.maxHp;
     const hurt = f < 0.999;

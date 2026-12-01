@@ -10,6 +10,7 @@ import * as THREE from "three";
 const BEAMS = 160;
 const SPARKS = 360;
 const BLASTS = 10;
+const SCORCHES = 80;
 
 export class Effects {
   private beams: THREE.InstancedMesh;
@@ -29,6 +30,10 @@ export class Effects {
   private blastLife = new Float32Array(BLASTS);
   private blastSize = new Float32Array(BLASTS);
   private blastNext = 0;
+
+  /** burnt patches left where machines died — the yard keeps the fight's history */
+  private scorch: THREE.InstancedMesh;
+  private scorchNext = 0;
 
   private m = new THREE.Matrix4();
   private q = new THREE.Quaternion();
@@ -67,6 +72,30 @@ export class Effects {
       this.sparks.setColorAt(i, this.c.setRGB(0, 0, 0));
     }
     scene.add(this.sparks);
+
+    const sc = document.createElement("canvas");
+    sc.width = sc.height = 128;
+    const sg = sc.getContext("2d")!;
+    const gr = sg.createRadialGradient(64, 64, 4, 64, 64, 62);
+    gr.addColorStop(0, "rgba(10,8,6,0.85)");
+    gr.addColorStop(0.5, "rgba(20,14,8,0.55)");
+    gr.addColorStop(1, "rgba(20,14,8,0)");
+    sg.fillStyle = gr;
+    sg.fillRect(0, 0, 128, 128);
+    for (let i = 0; i < 14; i++) {
+      sg.strokeStyle = "rgba(10,8,6,0.5)";
+      sg.lineWidth = 2;
+      const a = Math.random() * Math.PI * 2;
+      sg.beginPath(); sg.moveTo(64, 64); sg.lineTo(64 + Math.cos(a) * 60, 64 + Math.sin(a) * 60); sg.stroke();
+    }
+    this.scorch = new THREE.InstancedMesh(
+      new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(sc), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 }),
+      SCORCHES,
+    );
+    this.scorch.frustumCulled = false;
+    for (let i = 0; i < SCORCHES; i++) this.scorch.setMatrixAt(i, this.m.makeScale(0, 0, 0));
+    scene.add(this.scorch);
 
     for (let i = 0; i < BLASTS; i++) {
       const b = new THREE.Mesh(
@@ -129,13 +158,20 @@ export class Effects {
   }
 
   explode(at: THREE.Vector3, size: number) {
+    // leave a burn on the ground
+    const si = this.scorchNext++ % SCORCHES;
+    const sz = 1.4 + size * 1.8;
+    this.q.setFromAxisAngle(this.v.set(0, 1, 0), Math.random() * Math.PI * 2);
+    this.m.compose(this.s.set(at.x, 0.012 + (si % 7) * 0.0005, at.z), this.q, this.v.set(sz, 1, sz));
+    this.scorch.setMatrixAt(si, this.m);
+    this.scorch.instanceMatrix.needsUpdate = true;
     const i = this.blastNext++ % BLASTS;
     this.blastLife[i] = 1;
     this.blastSize[i] = 0.8 + size * 1.6;
     this.blasts[i].position.copy(at);
     this.blasts[i].visible = true;
     this.burst(at, 14 + Math.round(size * 10), 0xffb050, 5 + size * 2, 0.6, 0.07);
-    this.burst(at, 8 + Math.round(size * 6), 0x50545a, 4, 1.1, 0.12); // metal debris
+    this.burst(at, 10 + Math.round(size * 8), 0x6a7078, 4.5, 1.6, 0.16 + size * 0.06); // metal debris
   }
 
   update(dt: number) {

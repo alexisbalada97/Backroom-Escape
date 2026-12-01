@@ -197,30 +197,36 @@ export default function DefenseShell() {
               THIS ONE NEEDS A KEYBOARD + MOUSE, OR A VR HEADSET (META QUEST BROWSER).
             </p>
           ) : (
-            <div className={`${font} mt-7 grid grid-cols-1 gap-x-10 gap-y-1.5 text-[11px] text-cyan-100/45 sm:grid-cols-2`}>
-              {vr ? (
-                <>
-                  <span>LEFT STICK — MOVE (PUSH FULLY = RUN)</span>
-                  <span>RIGHT STICK — SNAP TURN</span>
-                  <span>RIGHT TRIGGER — FIRE / PLACE / BUY</span>
-                  <span>SWING LEFT HAND — SHOCK BATON</span>
-                  <span>A — BUILD MODE · B — CANCEL</span>
-                  <span>X — START NEXT WAVE</span>
-                  <span>GRIP AT YOUR HIP — HOLSTER / DRAW</span>
-                  <span>FREE HAND + GRIP ON A HANDLE — MOVE IT</span>
-                </>
-              ) : (
-                <>
-                  <span>WASD — MOVE · SHIFT — RUN</span>
-                  <span>MOUSE — AIM · CLICK — FIRE</span>
-                  <span>RIGHT CLICK / F — SHOCK BATON</span>
-                  <span>Q — CYCLE BUILD ITEMS · X — CANCEL</span>
-                  <span>CLICK TERMINAL / 1-4 — BUY</span>
-                  <span>N — START NEXT WAVE · ESC — PAUSE</span>
-                  <span>H — HOLSTER / DRAW</span>
-                  <span>E AT A YELLOW HANDLE (FROM BEHIND) — MOVE IT</span>
-                </>
-              )}
+            <div className={`${font} mt-8 grid grid-cols-1 gap-x-10 gap-y-2 border-y border-cyan-200/10 py-5 text-[11px] sm:grid-cols-2`}>
+              {(vr
+                ? [
+                    ["L-STICK", "move · push fully to run"],
+                    ["R-STICK", "snap turn"],
+                    ["R-TRIGGER", "fire · place · buy"],
+                    ["SWING L", "shock baton"],
+                    ["A / B", "build mode / cancel"],
+                    ["X", "start next wave"],
+                    ["GRIP @ HIP", "holster / draw"],
+                    ["GRIP @ HANDLE", "move a defense (free hand)"],
+                  ]
+                : [
+                    ["WASD", "move · shift to run"],
+                    ["MOUSE", "aim · click to fire"],
+                    ["R-CLICK / F", "shock baton"],
+                    ["Q / X", "cycle build items / cancel"],
+                    ["1-4", "buy at the terminal"],
+                    ["N", "start next wave"],
+                    ["H", "holster / draw"],
+                    ["E", "move a defense (from behind)"],
+                  ]
+              ).map(([k, a]) => (
+                <div key={k} className="flex items-center gap-3">
+                  <kbd className="min-w-[5.5rem] rounded-sm border border-cyan-200/30 bg-cyan-200/10 px-2 py-0.5 text-center text-[10px] text-cyan-50 shadow-[inset_0_-2px_0_rgba(64,224,255,0.25)]">
+                    {k}
+                  </kbd>
+                  <span className="tracking-[0.08em] text-cyan-100/55">{a}</span>
+                </div>
+              ))}
             </div>
           )}
 
@@ -532,7 +538,10 @@ function Scoreboard({ team }: { team: TeamEntry[] }) {
 
 function Panel({ children, dim = false }: { children: React.ReactNode; dim?: boolean }) {
   return (
-    <div className={`absolute inset-0 z-10 ${dim ? "bg-[#05070b]/85" : "bg-[#05070b]/70"} backdrop-blur-[2px]`}>
+    <div
+      className={`absolute inset-0 z-10 ${dim ? "bg-[#05070b]/80 backdrop-blur-[2px]" : ""}`}
+      style={dim ? undefined : { background: "radial-gradient(ellipse at 50% 45%, rgba(5,7,11,0.82) 0%, rgba(5,7,11,0.55) 55%, rgba(5,7,11,0.25) 100%)" }}
+    >
       <div className="absolute inset-0 overflow-y-auto">
         <div className="flex min-h-full flex-col items-center justify-center px-6 py-10">{children}</div>
       </div>

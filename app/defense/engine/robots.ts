@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { Enemy } from "./world";
 import type { EnemyKind } from "./config";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 
 /**
  * Robots drawn with instancing: every part of every robot type is ONE
@@ -28,66 +29,150 @@ interface KindDef {
   parts: PartDef[];
 }
 
-const box = (w: number, h: number, d: number) => new THREE.BoxGeometry(w, h, d);
+/** bevelled box: edges catch the light, which is most of what "not cheap" means */
+const rbox = (w: number, h: number, d: number, r = 0.04) =>
+  new RoundedBoxGeometry(w, h, d, 2, Math.min(r, w / 2.2, h / 2.2, d / 2.2));
 
-function metal(color: number) {
-  return new THREE.MeshStandardMaterial({ color, metalness: 0.55, roughness: 0.42 });
+/** panel seams + scratches, shared by every robot body (tinted per material) */
+let panelTex: THREE.CanvasTexture | null = null;
+function panels() {
+  if (panelTex) return panelTex;
+  const c = document.createElement("canvas");
+  c.width = c.height = 256;
+  const g = c.getContext("2d")!;
+  g.fillStyle = "#d8d8d8";
+  g.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 2600; i++) {
+    const v = 190 + Math.random() * 60;
+    g.fillStyle = `rgb(${v},${v},${v})`;
+    g.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
+  }
+  g.strokeStyle = "rgba(40,40,40,0.55)";
+  g.lineWidth = 3;
+  g.strokeRect(6, 6, 244, 244);
+  g.beginPath();
+  g.moveTo(6, 128); g.lineTo(250, 128);
+  g.moveTo(128, 6); g.lineTo(128, 128);
+  g.stroke();
+  // rivets
+  g.fillStyle = "rgba(60,60,60,0.8)";
+  for (const [x, y] of [[18, 18], [238, 18], [18, 238], [238, 238], [18, 116], [238, 116]]) {
+    g.beginPath(); g.arc(x, y, 4, 0, Math.PI * 2); g.fill();
+  }
+  // scratches and grime
+  g.strokeStyle = "rgba(255,255,255,0.35)";
+  g.lineWidth = 1;
+  for (let i = 0; i < 40; i++) {
+    const x = Math.random() * 256, y = Math.random() * 256;
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + (Math.random() - 0.5) * 40, y + (Math.random() - 0.5) * 12); g.stroke();
+  }
+  const gr = g.createLinearGradient(0, 0, 0, 256);
+  gr.addColorStop(0, "rgba(0,0,0,0)");
+  gr.addColorStop(1, "rgba(40,25,10,0.35)");
+  g.fillStyle = gr;
+  g.fillRect(0, 0, 256, 256);
+  panelTex = new THREE.CanvasTexture(c);
+  panelTex.colorSpace = THREE.SRGBColorSpace;
+  return panelTex;
 }
-const JOINT = new THREE.MeshStandardMaterial({ color: 0x24272c, metalness: 0.6, roughness: 0.5 });
+
+function metal(color: number, rough = 0.42) {
+  return new THREE.MeshStandardMaterial({ color, metalness: 0.6, roughness: rough, map: panels() });
+}
+const JOINT = new THREE.MeshStandardMaterial({ color: 0x1d2024, metalness: 0.75, roughness: 0.38 });
 function eyeMat(r = 1, g = 0.08, b = 0.05) {
   return new THREE.MeshStandardMaterial({
     color: 0x000000,
     emissive: new THREE.Color(r, g, b),
-    emissiveIntensity: 2,
+    emissiveIntensity: 2.6,
   });
 }
 
-function humanoid(scale: number, body: THREE.Material, eye: THREE.Material, bulk: number): PartDef[] {
-  const s = scale;
+/**
+ * A bipedal machine: armored shins and forearms over dark joints, a chest
+ * plate with a glowing core, a visor, shoulder pads, an antenna.
+ */
+function humanoid(scale: number, body: THREE.Material, plate: THREE.Material, eye: THREE.Material, bulk: number): PartDef[] {
+  const s = scale, b = bulk;
+  const hipX = 0.17 * b * s, shX = (0.35 * b + 0.12) * s;
+  const P = (x: number, y: number, z: number): [number, number, number] => [x, y, z];
+  const leg = (side: -1 | 1, anim: Anim): PartDef[] => [
+    // thigh (dark joint)
+    { geo: rbox(0.17 * b * s, 0.48 * s, 0.19 * b * s, 0.05 * s), mat: JOINT, pivot: P(side * hipX, 0.86 * s, 0), offset: P(0, -0.24 * s, 0), anim },
+    // armored shin
+    { geo: rbox(0.22 * b * s, 0.46 * s, 0.26 * b * s, 0.06 * s), mat: body, pivot: P(side * hipX, 0.86 * s, 0), offset: P(0, -0.62 * s, 0.02 * s), anim, flash: true },
+    // foot
+    { geo: rbox(0.22 * b * s, 0.09 * s, 0.36 * b * s, 0.03 * s), mat: JOINT, pivot: P(side * hipX, 0.86 * s, 0), offset: P(0, -0.82 * s, 0.07 * s), anim },
+  ];
+  const arm = (side: -1 | 1, anim: Anim): PartDef[] => [
+    // shoulder pad
+    { geo: rbox(0.3 * b * s, 0.2 * s, 0.32 * b * s, 0.07 * s), mat: plate, pivot: P(side * shX, 1.55 * s, 0), offset: P(side * 0.03 * s, 0.04 * s, 0), anim, flash: true },
+    // upper arm
+    { geo: rbox(0.13 * b * s, 0.38 * s, 0.13 * b * s, 0.04 * s), mat: JOINT, pivot: P(side * shX, 1.55 * s, 0), offset: P(0, -0.22 * s, 0), anim },
+    // armored forearm / fist
+    { geo: rbox(0.2 * b * s, 0.44 * s, 0.2 * b * s, 0.06 * s), mat: body, pivot: P(side * shX, 1.55 * s, 0), offset: P(0, -0.58 * s, 0.03 * s), anim, flash: true },
+  ];
   return [
-    { geo: box(0.7 * bulk * s, 0.8 * s, 0.45 * bulk * s), mat: body, pivot: [0, 1.25 * s, 0], offset: [0, 0, 0], anim: "none", flash: true },
-    { geo: box(0.5 * bulk * s, 0.22 * s, 0.38 * bulk * s), mat: JOINT, pivot: [0, 0.86 * s, 0], offset: [0, 0, 0], anim: "none" },
-    { geo: box(0.36 * s, 0.32 * s, 0.34 * s), mat: body, pivot: [0, 1.66 * s, 0], offset: [0, 0.18 * s, 0], anim: "head", flash: true },
-    { geo: box(0.3 * s, 0.06 * s, 0.05 * s), mat: eye, pivot: [0, 1.66 * s, 0], offset: [0, 0.2 * s, 0.175 * s], anim: "head" },
-    { geo: box(0.2 * bulk * s, 0.86 * s, 0.22 * bulk * s), mat: JOINT, pivot: [-0.17 * bulk * s, 0.86 * s, 0], offset: [0, -0.43 * s, 0], anim: "legL" },
-    { geo: box(0.2 * bulk * s, 0.86 * s, 0.22 * bulk * s), mat: JOINT, pivot: [0.17 * bulk * s, 0.86 * s, 0], offset: [0, -0.43 * s, 0], anim: "legR" },
-    { geo: box(0.17 * bulk * s, 0.78 * s, 0.17 * bulk * s), mat: body, pivot: [-(0.35 * bulk + 0.12) * s, 1.55 * s, 0], offset: [0, -0.36 * s, 0], anim: "armL", flash: true },
-    { geo: box(0.17 * bulk * s, 0.78 * s, 0.17 * bulk * s), mat: body, pivot: [(0.35 * bulk + 0.12) * s, 1.55 * s, 0], offset: [0, -0.36 * s, 0], anim: "armR", flash: true },
+    // pelvis + spine
+    { geo: rbox(0.5 * b * s, 0.2 * s, 0.34 * b * s, 0.06 * s), mat: JOINT, pivot: P(0, 0.88 * s, 0), offset: P(0, 0, 0), anim: "none" },
+    { geo: new THREE.CylinderGeometry(0.09 * s, 0.11 * s, 0.3 * s, 8), mat: JOINT, pivot: P(0, 1.03 * s, 0), offset: P(0, 0, 0), anim: "none" },
+    // torso + chest plate + glowing core
+    { geo: rbox(0.66 * b * s, 0.62 * s, 0.42 * b * s, 0.09 * s), mat: body, pivot: P(0, 1.38 * s, 0), offset: P(0, 0, 0), anim: "none", flash: true },
+    { geo: rbox(0.5 * b * s, 0.36 * s, 0.1 * s, 0.04 * s), mat: plate, pivot: P(0, 1.44 * s, 0.21 * b * s), offset: P(0, 0, 0), anim: "none", flash: true },
+    { geo: new THREE.CylinderGeometry(0.06 * s, 0.06 * s, 0.04 * s, 12).rotateX(Math.PI / 2), mat: eye, pivot: P(0, 1.42 * s, 0.27 * b * s), offset: P(0, 0, 0), anim: "none" },
+    // head, visor, antenna
+    { geo: rbox(0.34 * s, 0.3 * s, 0.34 * s, 0.08 * s), mat: body, pivot: P(0, 1.7 * s, 0), offset: P(0, 0.16 * s, 0), anim: "head", flash: true },
+    { geo: rbox(0.3 * s, 0.07 * s, 0.06 * s, 0.025 * s), mat: eye, pivot: P(0, 1.7 * s, 0), offset: P(0, 0.18 * s, 0.16 * s), anim: "head" },
+    { geo: new THREE.CylinderGeometry(0.008 * s, 0.012 * s, 0.26 * s, 5), mat: JOINT, pivot: P(0, 1.7 * s, 0), offset: P(0.11 * s, 0.42 * s, -0.06 * s), anim: "head" },
+    ...leg(-1, "legL"),
+    ...leg(1, "legR"),
+    ...arm(-1, "armL"),
+    ...arm(1, "armR"),
   ];
 }
 
 function buildKinds(): Record<EnemyKind, KindDef> {
-  const crawlerBody = metal(0xb39a3c);
-  const crawlerLeg = (pivot: [number, number, number], anim: Anim): PartDef => ({
-    geo: box(0.08, 0.08, 0.62),
-    mat: JOINT,
-    pivot,
-    offset: [pivot[0] > 0 ? 0.22 : -0.22, -0.15, 0],
-    anim,
-  });
+  const crawlerBody = metal(0xc4a23a, 0.4);
+  const crawlerShell = metal(0x2a2a2e, 0.35);
+  // two-segment legs: a thigh reaching out and a shin stabbing down
+  const crawlerLeg = (pivot: [number, number, number], anim: Anim): PartDef[] => {
+    const sx = pivot[0] > 0 ? 1 : -1;
+    return [
+      { geo: rbox(0.36, 0.07, 0.07, 0.03), mat: JOINT, pivot, offset: [sx * 0.2, 0.06, 0], anim },
+      { geo: rbox(0.07, 0.42, 0.07, 0.03), mat: crawlerBody, pivot, offset: [sx * 0.38, -0.14, 0], anim },
+    ];
+  };
+  const drone = metal(0xd5dbe2, 0.3);
   return {
     crawler: {
       max: 70,
       parts: [
-        { geo: box(0.7, 0.28, 0.85), mat: crawlerBody, pivot: [0, 0.45, 0], offset: [0, 0, 0], anim: "none", flash: true },
-        { geo: box(0.5, 0.06, 0.05), mat: eyeMat(1, 0.5, 0.05), pivot: [0, 0.48, 0.43], offset: [0, 0, 0], anim: "none" },
-        crawlerLeg([0.32, 0.45, 0.25], "legFR"),
-        crawlerLeg([-0.32, 0.45, 0.25], "legFL"),
-        crawlerLeg([0.32, 0.45, -0.25], "legBR"),
-        crawlerLeg([-0.32, 0.45, -0.25], "legBL"),
+        { geo: rbox(0.62, 0.26, 0.78, 0.1), mat: crawlerBody, pivot: [0, 0.45, 0], offset: [0, 0, 0], anim: "none", flash: true },
+        { geo: rbox(0.5, 0.14, 0.6, 0.07), mat: crawlerShell, pivot: [0, 0.6, -0.04], offset: [0, 0, 0], anim: "none", flash: true },
+        { geo: rbox(0.36, 0.18, 0.22, 0.06), mat: crawlerShell, pivot: [0, 0.47, 0.42], offset: [0, 0, 0], anim: "none" },
+        { geo: rbox(0.28, 0.05, 0.04, 0.02), mat: eyeMat(1.2, 0.55, 0.05), pivot: [0, 0.5, 0.535], offset: [0, 0, 0], anim: "none" },
+        ...crawlerLeg([0.3, 0.45, 0.25], "legFR"),
+        ...crawlerLeg([-0.3, 0.45, 0.25], "legFL"),
+        ...crawlerLeg([0.3, 0.45, -0.25], "legBR"),
+        ...crawlerLeg([-0.3, 0.45, -0.25], "legBL"),
       ],
     },
-    walker: { max: 50, parts: humanoid(1, metal(0x8c9299), eyeMat(), 1) },
+    walker: { max: 50, parts: humanoid(1, metal(0x9aa1a8), metal(0x3c4a58, 0.5), eyeMat(), 1) },
     drone: {
       max: 30,
       parts: [
-        { geo: new THREE.OctahedronGeometry(0.42, 0), mat: metal(0xc5ccd4), pivot: [0, 0, 0], offset: [0, 0, 0], anim: "none", flash: true },
-        { geo: new THREE.TorusGeometry(0.58, 0.05, 6, 20), mat: JOINT, pivot: [0, 0.05, 0], offset: [0, 0, 0], anim: "rotor" },
-        { geo: box(0.2, 0.08, 0.08), mat: eyeMat(), pivot: [0, -0.05, 0.36], offset: [0, 0, 0], anim: "none" },
+        { geo: new THREE.SphereGeometry(0.34, 16, 12), mat: drone, pivot: [0, 0, 0], offset: [0, 0, 0], anim: "none", flash: true },
+        { geo: new THREE.CylinderGeometry(0.42, 0.3, 0.12, 16), mat: JOINT, pivot: [0, 0, 0], offset: [0, -0.05, 0], anim: "none" },
+        { geo: new THREE.TorusGeometry(0.62, 0.04, 6, 28), mat: JOINT, pivot: [0, 0.05, 0], offset: [0, 0, 0], anim: "rotor" },
+        // four rotor blades on arms
+        { geo: rbox(1.5, 0.03, 0.12, 0.015), mat: drone, pivot: [0, 0.12, 0], offset: [0, 0, 0], anim: "rotor" },
+        { geo: rbox(0.12, 0.03, 1.5, 0.015), mat: drone, pivot: [0, 0.12, 0], offset: [0, 0, 0], anim: "rotor" },
+        { geo: new THREE.SphereGeometry(0.11, 12, 8), mat: eyeMat(1.4, 0.06, 0.04), pivot: [0, -0.08, 0.3], offset: [0, 0, 0], anim: "none" },
+        { geo: new THREE.CylinderGeometry(0.03, 0.03, 0.34, 6).rotateX(Math.PI / 2), mat: JOINT, pivot: [0, -0.2, 0.18], offset: [0, 0, 0], anim: "none" },
       ],
     },
-    brute: { max: 16, parts: humanoid(1.35, metal(0x8a4e26), eyeMat(1, 0.25, 0.05), 1.6) },
-    titan: { max: 2, parts: humanoid(2.3, metal(0x2c2c33), eyeMat(1.4, 0.05, 0.05), 1.7) },
+    brute: { max: 16, parts: humanoid(1.35, metal(0xb06a30), metal(0x2c2a28, 0.55), eyeMat(1, 0.3, 0.05), 1.6) },
+    titan: { max: 2, parts: humanoid(2.3, metal(0x3a3a44, 0.35), metal(0x8a1a1a, 0.4), eyeMat(1.6, 0.05, 0.05), 1.7) },
   };
 }
 
