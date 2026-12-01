@@ -1449,8 +1449,21 @@ export class DefenseEngine {
         if (ev.id !== this.myId) break;
         this.hurtFlash = 1;
         this.shake = Math.min(1, this.shake + 0.35);
-        this.audio.play("hurt", undefined, 0.7);
-        if (this.inVR) this.vr.pulse("both", 0.6, 120);
+        if (ev.sx !== undefined && ev.sz !== undefined) {
+          // which side did it come from? buzz that hand, pan the sound there
+          const src = new THREE.Vector3(ev.sx, 1.2, ev.sz);
+          this.audio.play("hurt", src, 1.2);
+          if (this.inVR) {
+            const dx = ev.sx - this.me.pos.x, dz = ev.sz - this.me.pos.z;
+            const side = dx * Math.cos(this.yaw) - dz * Math.sin(this.yaw);
+            const d = Math.hypot(dx, dz);
+            if (d < 0.3 || Math.abs(side) < d * 0.35) this.vr.pulse("both", 0.7, 130);
+            else this.vr.pulse(side > 0 ? "right" : "left", 0.9, 160);
+          }
+        } else {
+          this.audio.play("hurt", undefined, 0.7);
+          if (this.inVR) this.vr.pulse("both", 0.6, 120);
+        }
         break;
       case "playerDown":
         if (ev.id !== this.myId) {

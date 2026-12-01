@@ -101,7 +101,7 @@ export function encodeEvent(e: WorldEvent, by = -1): (string | number)[] | null 
     case "structureLost":
       return ["sl", SHOP_ORDER.indexOf(e.s.kind)];
     case "playerHit":
-      return ["ph", e.id, Math.round(e.amount)];
+      return ["ph", e.id, Math.round(e.amount), r1(e.sx ?? 9999), r1(e.sz ?? 9999)];
     case "playerDown":
       return ["pd", e.id];
     case "playerUp":
@@ -147,7 +147,13 @@ export function decodeEvent(a: (string | number)[]): { ev: WorldEvent; by: numbe
       return { ev: { t: "structureLost", s }, by: -1 };
     }
     case "ph":
-      return { ev: { t: "playerHit", id: a[1] as number, amount: a[2] as number }, by: -1 };
+      return {
+        ev: {
+          t: "playerHit", id: a[1] as number, amount: a[2] as number,
+          sx: a[3] === 9999 ? undefined : (a[3] as number), sz: a[4] === 9999 ? undefined : (a[4] as number),
+        },
+        by: -1,
+      };
     case "pd":
       return { ev: { t: "playerDown", id: a[1] as number }, by: -1 };
     case "pu":

@@ -66,7 +66,7 @@ export type WorldEvent =
   | { t: "shieldHit"; at: THREE.Vector3 }
   | { t: "structureHit"; s: Structure }
   | { t: "structureLost"; s: Structure }
-  | { t: "playerHit"; id: number; amount: number }
+  | { t: "playerHit"; id: number; amount: number; sx?: number; sz?: number }
   | { t: "playerDown"; id: number }
   | { t: "playerUp"; id: number }
   | { t: "reward"; amount: number; at: THREE.Vector3 }
@@ -616,11 +616,12 @@ export class World {
     this.events.push({ t: "shieldHit", at });
   }
 
-  private hitPlayer(p: PlayerState, amount: number) {
+  /** `from`: where the hit came from (for directional haptics in VR) */
+  private hitPlayer(p: PlayerState, amount: number, from?: THREE.Vector3) {
     if (!p.alive) return;
     p.hp -= amount;
     p.lastHit = this.time;
-    this.events.push({ t: "playerHit", id: p.id, amount });
+    this.events.push({ t: "playerHit", id: p.id, amount, sx: from?.x, sz: from?.z });
     if (p.hp <= 0) {
       p.alive = false;
       p.hp = 0;
@@ -748,7 +749,7 @@ export class World {
       attack = () => this.hitCore(def.damage);
       tx = 0; tz = 0;
     } else if (playerAggro && p && pd < def.radius + 1.0) {
-      attack = () => this.hitPlayer(p, def.damage);
+      attack = () => this.hitPlayer(p, def.damage, e.pos);
       tx = p.pos.x; tz = p.pos.z;
     } else if (playerAggro && p) {
       tx = p.pos.x; tz = p.pos.z;
@@ -1017,7 +1018,7 @@ export class World {
     }
     if (!hostile) return;
     for (const p of this.players.values()) {
-      if (p.alive && p.present && Math.hypot(p.pos.x - at.x, p.pos.z - at.z) < radius) this.hitPlayer(p, damage);
+      if (p.alive && p.present && Math.hypot(p.pos.x - at.x, p.pos.z - at.z) < radius) this.hitPlayer(p, damage, at);
     }
     for (const st of this.structures) {
       if (st.alive && Math.hypot(st.pos.x - at.x, st.pos.z - at.z) < radius) this.hitStructure(st, damage);
@@ -1238,7 +1239,7 @@ export class World {
         const top = Math.max(0.6, p.headY);
         const y = Math.max(0.2, Math.min(top, pr.pos.y));
         if (Math.hypot(pr.pos.x - p.pos.x, pr.pos.y - y, pr.pos.z - p.pos.z) < 0.25 + BOLT.radius) {
-          this.hitPlayer(p, ENEMIES.gunner.damage);
+          this.hitPlayer(p, ENEMIES.gunner.damage, pr.pos.clone().addScaledVector(pr.vel, -0.2));
           hit = true;
           break;
         }
