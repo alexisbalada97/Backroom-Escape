@@ -11,6 +11,7 @@ import {
 } from "react";
 import type { Engine, EngineCallbacks, GameState, HudState, MinimapState } from "./engine/Engine";
 import Minimap from "./Minimap";
+import { NetSession, normalizeCode, type NetPlayer } from "./net/Net";
 
 const GameCanvas = dynamic(() => import("./GameCanvas"), { ssr: false });
 
@@ -24,6 +25,7 @@ const INITIAL_HUD: HudState = {
   sneaking: false,
   cheats: null,
   mapCheat: false,
+  net: null,
 };
 
 export default function GameShell() {
@@ -40,6 +42,24 @@ export default function GameShell() {
   const [resuming, setResuming] = useState(false);
   const [banner, setBanner] = useState<{ title: string; hint: string } | null>(null);
   const [showCredits, setShowCredits] = useState(false);
+  // ---- VR + online
+  const vrSupported = useVRSupport();
+  const lastRunVRRef = useRef(false);
+  const [net, setNet] = useState<NetSession | null>(null);
+  const [runSeed, setRunSeed] = useState<number | undefined>(undefined);
+  const [lobby, setLobby] = useState<NetPlayer[]>([]);
+  const [view, setView] = useState<"main" | "online" | "lobby">("main");
+  const [netBusy, setNetBusy] = useState(false);
+  const [netError, setNetError] = useState<string | null>(null);
+  // remembered between visits (per-device convenience only)
+  const [playerName, setPlayerName] = useState(() => {
+    try {
+      return typeof window === "undefined" ? "" : localStorage.getItem("backrooms:name") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [joinCode, setJoinCode] = useState("");
   const isTouch = useMediaQuery("(pointer: coarse)");
   const portrait = useMediaQuery("(orientation: portrait)");
 
@@ -110,11 +130,19 @@ export default function GameShell() {
     if (isTouch && portrait) engineRef.current?.pause();
   }, [isTouch, portrait]);
 
-  const begin = () => engineRef.current?.start();
+  const begin = () => {
+    lastRunVRRef.current = false;
+    engineRef.current?.start();
+  };
+  const beginVR = () => {
+    lastRunVRRef.current = true;
+    engineRef.current?.startVR();
+  };
   const resume = () => {
     setResuming(true);
     engineRef.current?.resume();
   };
+  const resumeVR = () => engineRef.current?.resumeVR();
   /** Tear down the current run and remount a fresh engine (new maze). */
   const resetRun = (autoStart: boolean) => {
     autoStartRef.current = autoStart;
@@ -130,8 +158,64 @@ export default function GameShell() {
     engineRef.current = null;
     setRunId((r) => r + 1);
   };
-  const retry = () => resetRun(true);
+  // A headset session can only open from a click on the menu itself, so
+  // VR players land back on the menu instead of auto-starting flat.
+  const retry = () => resetRun(!lastRunVRRef.current);
   const exitToMenu = () => resetRun(false);
+
+  /* ------------------------------ online ------------------------------ */
+
+  const wireNet = (s: NetSession) => {
+    s.onLobby = (ps) => setLobby([...ps]);
+    s.onStart = (seed) => {
+      setRunSeed(seed);
+      setView("main");
+      resetRun(false); // everyone remounts into the host's maze
+    };
+    s.onClosed = (reason) => {
+      setNet(null);
+      setRunSeed(undefined);
+      setLobby([]);
+      setNetError(reason);
+      resetRun(false);
+      setView("online");
+    };
+    setNet(s);
+    setLobby([...s.players]);
+  };
+
+  const withNet = async (fn: () => Promise<NetSession>) => {
+    if (netBusy) return;
+    setNetBusy(true);
+    setNetError(null);
+    try {
+      localStorage.setItem("backrooms:name", playerName.trim());
+    } catch {
+      /* storage blocked */
+    }
+    try {
+      const s = await fn();
+      wireNet(s);
+      if (s.seed !== null) s.onStart?.(s.seed); // joined a run in progress
+      else setView("lobby");
+    } catch (e) {
+      setNetError(e instanceof Error ? e.message.toUpperCase() : "CONNECTION FAILED");
+    } finally {
+      setNetBusy(false);
+    }
+  };
+  const createRoom = () => withNet(() => NetSession.host(playerName));
+  const joinRoom = () => withNet(() => NetSession.join(joinCode, playerName));
+  const startOnlineRun = () => net?.startRun((Date.now() ^ (Math.random() * 0xffffff)) >>> 0);
+  const leaveRoom = () => {
+    net?.close();
+    setNet(null);
+    setRunSeed(undefined);
+    setLobby([]);
+    setView("main");
+    resetRun(false);
+  };
+  useEffect(() => () => net?.close(), [net]);
 
   const mmss = useMemo(() => {
     const m = Math.floor(stats.seconds / 60);
@@ -141,7 +225,13 @@ export default function GameShell() {
 
   return (
     <div className="fixed inset-0 select-none overflow-hidden bg-black">
-      <GameCanvas key={runId} callbacksRef={callbacksRef} onReady={handleReady} />
+      <GameCanvas
+        key={runId}
+        callbacksRef={callbacksRef}
+        onReady={handleReady}
+        seed={runSeed}
+        net={net}
+      />
 
       {/* dev/cheat toast — sits above everything */}
       {toast && (
@@ -200,6 +290,13 @@ export default function GameShell() {
               <div className="font-elite mt-3 text-[12px] tracking-[0.28em] text-amber-100/80">
                 {banner.hint}
               </div>
+            </div>
+          )}
+
+          {/* online status */}
+          {hud.net && (
+            <div className="font-elite absolute right-5 top-4 text-[11px] tracking-[0.25em] text-sky-200/60">
+              {hud.net}
             </div>
           )}
 
@@ -292,6 +389,28 @@ export default function GameShell() {
                 BACK
               </ArmedButton>
             </>
+          ) : view === "online" && !net ? (
+            <OnlinePanel
+              name={playerName}
+              setName={setPlayerName}
+              code={joinCode}
+              setCode={(c) => setJoinCode(normalizeCode(c))}
+              busy={netBusy}
+              error={netError}
+              onCreate={createRoom}
+              onJoin={joinRoom}
+              onBack={() => {
+                setNetError(null);
+                setView("main");
+              }}
+            />
+          ) : net && runSeed === undefined ? (
+            <LobbyPanel
+              net={net}
+              players={lobby}
+              onStart={startOnlineRun}
+              onLeave={leaveRoom}
+            />
           ) : (
             <>
               <div className="flicker-slow font-elite text-[11px] tracking-[0.6em] text-amber-200/40">
@@ -308,7 +427,24 @@ export default function GameShell() {
                 it hear you walk.
               </p>
 
-              {isTouch ? (
+              {net && (
+                <div className="font-elite mt-6 border border-sky-200/20 bg-sky-200/5 px-6 py-3 text-center text-[12px] tracking-[0.25em] text-sky-100/70">
+                  ONLINE · ROOM {net.code} ·{" "}
+                  {lobby.map((p) => p.name).join(" · ")}
+                  <div className="mt-1 text-[10px] text-sky-100/40">
+                    SAME MAZE, SAME PAGES, ONE WANDERER. ENTER WHEN READY.
+                  </div>
+                </div>
+              )}
+
+              {vrSupported ? (
+                <div className="font-elite mt-7 grid grid-cols-2 gap-x-10 gap-y-1.5 text-[12px] tracking-[0.2em] text-amber-100/35">
+                  <span>LEFT STICK — WALK (PUSH FULLY = RUN)</span>
+                  <span>RIGHT STICK — SNAP TURN</span>
+                  <span>TRIGGER — TAKE / OPEN</span>
+                  <span>A — TORCH · X — SNEAK</span>
+                </div>
+              ) : isTouch ? (
                 <div className="font-elite mt-7 grid grid-cols-2 gap-x-10 gap-y-1.5 text-[12px] tracking-[0.2em] text-amber-100/35">
                   <span>LEFT STICK — WALK</span>
                   <span>RIGHT SIDE — LOOK</span>
@@ -338,6 +474,30 @@ export default function GameShell() {
                   </svg>
                   {booted ? "ENTER" : "LOADING TAPE…"}
                 </button>
+                {vrSupported && (
+                  <button
+                    onClick={beginVR}
+                    disabled={!booted}
+                    className="font-elite bg-sky-200/90 px-8 py-3 text-base tracking-[0.35em] text-black transition-all hover:bg-sky-100 disabled:opacity-40"
+                  >
+                    ENTER VR
+                  </button>
+                )}
+                {net ? (
+                  <button
+                    onClick={leaveRoom}
+                    className="font-elite border border-red-300/30 px-8 py-3 text-base tracking-[0.3em] text-red-200/70 transition-all hover:border-red-300/80"
+                  >
+                    LEAVE ROOM
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => setView("online")}
+                    className="font-elite border border-sky-200/40 px-8 py-3 text-base tracking-[0.3em] text-sky-100/75 transition-all hover:border-sky-200/80 hover:bg-sky-200/5"
+                  >
+                    PLAY ONLINE
+                  </button>
+                )}
                 <button
                   onClick={() => setShowCredits(true)}
                   className="font-elite border border-amber-100/40 px-8 py-3 text-base tracking-[0.3em] text-amber-100/75 transition-all hover:border-amber-100/80 hover:bg-amber-100/5 hover:text-amber-100"
@@ -361,23 +521,33 @@ export default function GameShell() {
             PAUSED
           </h2>
           <p className="font-elite mt-4 text-sm tracking-[0.2em] text-amber-100/40">
-            it is still in there. it does not pause.
+            {net
+              ? "online the world doesn't stop. it can still find you here."
+              : "it is still in there. it does not pause."}
           </p>
+          {vrSupported && (
+            <ArmedButton
+              onClick={resumeVR}
+              className="font-elite mt-8 bg-sky-200/90 px-10 py-3 tracking-[0.4em] text-black transition-all hover:bg-sky-100"
+            >
+              RESUME IN VR
+            </ArmedButton>
+          )}
           <ArmedButton
             onClick={resume}
             disabled={resuming}
-            className="font-elite mt-8 border border-amber-100/30 px-10 py-3 tracking-[0.4em] text-amber-100/80 transition-all hover:border-amber-100/80 hover:bg-amber-100/5 disabled:opacity-50"
+            className={`font-elite ${vrSupported ? "mt-4" : "mt-8"} border border-amber-100/30 px-10 py-3 tracking-[0.4em] text-amber-100/80 transition-all hover:border-amber-100/80 hover:bg-amber-100/5 disabled:opacity-50`}
           >
             {resuming ? "RESUMING…" : "RESUME"}
           </ArmedButton>
           <ArmedButton
-            onClick={exitToMenu}
+            onClick={net ? leaveRoom : exitToMenu}
             className="font-elite mt-4 border border-amber-100/15 px-10 py-2.5 text-sm tracking-[0.4em] text-amber-100/45 transition-all hover:border-red-300/50 hover:text-red-200/80 disabled:opacity-50"
           >
-            EXIT TO MENU
+            {net ? "LEAVE ROOM" : "EXIT TO MENU"}
           </ArmedButton>
           <p className="font-elite mt-3 text-[10px] tracking-[0.25em] text-amber-100/20">
-            THE RUN IS LOST. THE PAGES STAY.
+            {net ? "YOU WON'T BE ABLE TO COME BACK INTO THIS RUN." : "THE RUN IS LOST. THE PAGES STAY."}
           </p>
           <div className="mt-8 flex items-center gap-8">
             <GitHubBadge />
@@ -398,12 +568,16 @@ export default function GameShell() {
           <p className="font-elite mt-2 text-xs tracking-[0.2em] text-red-200/30">
             the backrooms keep what they catch.
           </p>
-          <ArmedButton
-            onClick={retry}
-            className="font-elite mt-10 border border-red-300/30 px-10 py-3 tracking-[0.4em] text-red-200/80 transition-all hover:border-red-300/80 hover:bg-red-300/5 disabled:opacity-40"
-          >
-            WAKE UP AGAIN
-          </ArmedButton>
+          {net ? (
+            <OnlineRunEnd net={net} onNewRun={startOnlineRun} onLeave={leaveRoom} status={hud.net} />
+          ) : (
+            <ArmedButton
+              onClick={retry}
+              className="font-elite mt-10 border border-red-300/30 px-10 py-3 tracking-[0.4em] text-red-200/80 transition-all hover:border-red-300/80 hover:bg-red-300/5 disabled:opacity-40"
+            >
+              WAKE UP AGAIN
+            </ArmedButton>
+          )}
         </Overlay>
       )}
 
@@ -419,17 +593,206 @@ export default function GameShell() {
           <p className="font-elite mt-2 text-xs tracking-[0.2em] text-amber-100/40">
             …or did you just noclip into level 1?
           </p>
-          <ArmedButton
-            onClick={retry}
-            className="font-elite mt-10 border border-amber-100/40 px-10 py-3 tracking-[0.4em] text-amber-100/90 transition-all hover:border-amber-100/90 hover:bg-amber-100/10 disabled:opacity-40"
-          >
-            GO BACK IN
-          </ArmedButton>
+          {net ? (
+            <OnlineRunEnd net={net} onNewRun={startOnlineRun} onLeave={leaveRoom} status={hud.net} />
+          ) : (
+            <ArmedButton
+              onClick={retry}
+              className="font-elite mt-10 border border-amber-100/40 px-10 py-3 tracking-[0.4em] text-amber-100/90 transition-all hover:border-amber-100/90 hover:bg-amber-100/10 disabled:opacity-40"
+            >
+              GO BACK IN
+            </ArmedButton>
+          )}
           <GitHubBadge className="mt-8" label="escaped? leave a star" />
         </Overlay>
       )}
     </div>
   );
+}
+
+/* ------------------------------ online UI ------------------------------ */
+
+const inputCls =
+  "font-elite w-full border border-amber-100/25 bg-black/50 px-4 py-2.5 text-center text-base tracking-[0.3em] text-amber-50 outline-none placeholder:text-amber-100/25 focus:border-amber-100/70";
+
+function OnlinePanel(props: {
+  name: string;
+  setName: (n: string) => void;
+  code: string;
+  setCode: (c: string) => void;
+  busy: boolean;
+  error: string | null;
+  onCreate: () => void;
+  onJoin: () => void;
+  onBack: () => void;
+}) {
+  return (
+    <div className="flex w-full max-w-sm flex-col items-center">
+      <h2 className="vhs-title font-elite text-3xl tracking-[0.35em] text-amber-50/90">ONLINE</h2>
+      <p className="font-elite mt-3 text-center text-[11px] leading-5 tracking-[0.15em] text-amber-100/40">
+        up to 4 survivors in the same maze. one of you hosts — keep that tab
+        open and in front: the host&apos;s machine runs the wanderer.
+      </p>
+      <label className="font-elite mt-7 self-start text-[10px] tracking-[0.4em] text-amber-100/40">
+        YOUR NAME
+      </label>
+      <input
+        className={`${inputCls} mt-1.5`}
+        value={props.name}
+        maxLength={14}
+        placeholder="STRANGER"
+        onChange={(e) => props.setName(e.target.value)}
+      />
+      <button
+        onClick={props.onCreate}
+        disabled={props.busy}
+        className="font-elite mt-6 w-full bg-amber-100/90 px-8 py-3 text-sm tracking-[0.4em] text-black transition-all hover:bg-amber-50 disabled:opacity-40"
+      >
+        {props.busy ? "CONNECTING…" : "CREATE ROOM"}
+      </button>
+      <div className="font-elite my-5 text-[10px] tracking-[0.5em] text-amber-100/25">— OR —</div>
+      <div className="flex w-full gap-2">
+        <input
+          className={inputCls}
+          value={props.code}
+          placeholder="CODE"
+          autoCapitalize="characters"
+          onChange={(e) => props.setCode(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && props.onJoin()}
+        />
+        <button
+          onClick={props.onJoin}
+          disabled={props.busy || props.code.length !== 5}
+          className="font-elite border border-sky-200/50 px-6 text-sm tracking-[0.3em] text-sky-100/85 transition-all hover:bg-sky-200/10 disabled:opacity-40"
+        >
+          JOIN
+        </button>
+      </div>
+      {props.error && (
+        <p className="font-elite mt-5 text-center text-[11px] tracking-[0.2em] text-red-300/80">
+          {props.error}
+        </p>
+      )}
+      <button
+        onClick={props.onBack}
+        className="font-elite mt-8 border border-amber-100/25 px-10 py-2 text-sm tracking-[0.4em] text-amber-100/60 transition-all hover:border-amber-100/70"
+      >
+        BACK
+      </button>
+    </div>
+  );
+}
+
+function LobbyPanel({
+  net,
+  players,
+  onStart,
+  onLeave,
+}: {
+  net: NetSession;
+  players: NetPlayer[];
+  onStart: () => void;
+  onLeave: () => void;
+}) {
+  return (
+    <div className="flex w-full max-w-sm flex-col items-center">
+      <div className="font-elite text-[11px] tracking-[0.6em] text-amber-200/40">INVITE CODE</div>
+      <div className="vhs-title font-elite mt-3 select-all text-6xl tracking-[0.3em] text-amber-50">
+        {net.code}
+      </div>
+      <p className="font-elite mt-3 text-center text-[11px] tracking-[0.15em] text-amber-100/40">
+        friends open this same page, press PLAY ONLINE and type the code.
+      </p>
+      <div className="mt-7 w-full border-y border-amber-100/10 py-3">
+        {players.map((p) => (
+          <div
+            key={p.id}
+            className="font-elite flex items-center justify-between py-1 text-sm tracking-[0.25em]"
+            style={{ color: `#${p.color.toString(16).padStart(6, "0")}` }}
+          >
+            <span>{p.name}</span>
+            <span className="text-[10px] text-amber-100/35">
+              {p.id === 0 ? "HOST" : ""}
+              {p.id === net.myId ? " (YOU)" : ""}
+            </span>
+          </div>
+        ))}
+      </div>
+      {net.isHost ? (
+        <button
+          onClick={onStart}
+          className="font-elite mt-7 w-full bg-amber-100/90 px-8 py-3 text-sm tracking-[0.4em] text-black transition-all hover:bg-amber-50"
+        >
+          START RUN ({players.length}/4)
+        </button>
+      ) : (
+        <div className="font-elite flicker-slow mt-7 text-sm tracking-[0.35em] text-amber-100/55">
+          WAITING FOR THE HOST…
+        </div>
+      )}
+      <button
+        onClick={onLeave}
+        className="font-elite mt-5 border border-red-300/25 px-10 py-2 text-sm tracking-[0.4em] text-red-200/60 transition-all hover:border-red-300/70"
+      >
+        LEAVE
+      </button>
+    </div>
+  );
+}
+
+function OnlineRunEnd({
+  net,
+  onNewRun,
+  onLeave,
+  status,
+}: {
+  net: NetSession;
+  onNewRun: () => void;
+  onLeave: () => void;
+  status: string | null;
+}) {
+  return (
+    <div className="mt-8 flex flex-col items-center">
+      {status && (
+        <p className="font-elite text-[11px] tracking-[0.25em] text-sky-100/50">{status}</p>
+      )}
+      {net.isHost ? (
+        <ArmedButton
+          onClick={onNewRun}
+          className="font-elite mt-5 border border-amber-100/40 px-10 py-3 tracking-[0.35em] text-amber-100/90 transition-all hover:border-amber-100/90 hover:bg-amber-100/10 disabled:opacity-40"
+        >
+          NEW RUN FOR EVERYONE
+        </ArmedButton>
+      ) : (
+        <p className="font-elite mt-5 text-[12px] tracking-[0.3em] text-amber-100/50">
+          WAITING FOR THE HOST TO START A NEW RUN…
+        </p>
+      )}
+      <ArmedButton
+        onClick={onLeave}
+        className="font-elite mt-4 border border-amber-100/15 px-10 py-2.5 text-sm tracking-[0.4em] text-amber-100/45 transition-all hover:border-red-300/50 hover:text-red-200/80"
+      >
+        LEAVE ROOM
+      </ArmedButton>
+    </div>
+  );
+}
+
+/** Does this browser have an immersive-VR capable headset (e.g. Quest Browser)? */
+function useVRSupport() {
+  const [ok, setOk] = useState(false);
+  useEffect(() => {
+    const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
+    if (!xr) return;
+    let alive = true;
+    xr.isSessionSupported("immersive-vr")
+      .then((v) => alive && setOk(v))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  return ok;
 }
 
 /**

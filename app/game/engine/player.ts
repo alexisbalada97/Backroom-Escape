@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { Level, WALL_H } from "./level";
 
 export const EYE_HEIGHT = 1.62;
+const UP = new THREE.Vector3(0, 1, 0);
 const RADIUS = 0.32;
 const WALK_SPEED = 2.7;
 const SPRINT_SPEED = 4.7;
@@ -54,6 +55,23 @@ export class Player {
   /** set by engine each frame the entity event wants the camera shaken */
   shake = 0;
 
+  /* ------------------------------ VR ------------------------------ */
+  /** true while an immersive WebXR session drives the camera */
+  vr = false;
+  /** yaw of the play-space rig (snap turns) */
+  private vrYaw = 0;
+  private dolly: THREE.Group | null = null;
+  private vrRecenter = 0;
+  /** snap turn requested since the last frame (applied after head follow) */
+  private pendingSnap = 0;
+  private qTmp = new THREE.Quaternion();
+  private vTmp = new THREE.Vector3();
+  /** world-space eye position — valid in flat and VR modes */
+  readonly head = new THREE.Vector3();
+  /** world-space torch aim (origin + unit direction) */
+  readonly aimOrigin = new THREE.Vector3();
+  readonly aimDir = new THREE.Vector3(0, 0, -1);
+
   onStep: ((sprinting: boolean) => void) | null = null;
   onFlashlightToggle: ((on: boolean) => void) | null = null;
 
@@ -82,7 +100,10 @@ export class Player {
     this.buildHands();
   }
 
+  private scene: THREE.Scene | null = null;
+
   addTo(scene: THREE.Scene) {
+    this.scene = scene;
     scene.add(this.camera);
     scene.add(this.lightRig);
     scene.add(this.body);
@@ -265,6 +286,74 @@ export class Player {
     this.lightRig.add(this.handTorch);
   }
 
+  /* -------------------------------- VR -------------------------------- */
+
+  /**
+   * Hand the camera to a play-space rig: the headset now owns the view,
+   * thumbsticks move the rig, and the body model hides (a body glued to a
+   * tracked head reads wrong in VR). Room-scale steps still collide —
+   * the rig is pushed back instead of letting your head into a wall.
+   */
+  enterVR(dolly: THREE.Group) {
+    if (this.vr) return;
+    this.vr = true;
+    this.dolly = dolly;
+    this.vrYaw = this.yaw;
+    dolly.position.set(this.pos.x, 0, this.pos.z);
+    dolly.rotation.set(0, this.vrYaw, 0);
+    dolly.add(this.camera);
+    this.camera.position.set(0, EYE_HEIGHT, 0);
+    this.camera.rotation.set(0, 0, 0);
+    this.vrRecenter = 4;
+    this.body.visible = false;
+    this.shake = 0;
+    this.crouch = 0;
+    // until a controller shows up the torch rides the headset
+    this.setTorchHand(null);
+  }
+
+  exitVR() {
+    if (!this.vr) return;
+    this.vr = false;
+    this.dolly?.remove(this.camera);
+    this.dolly = null;
+    this.scene?.add(this.camera);
+    this.camera.rotation.order = "YXZ";
+    this.body.visible = true;
+    this.scene?.add(this.lightRig);
+    this.lightRig.scale.set(1, 1, 1);
+    this.handTorch.scale.set(1, 1, 1);
+    this.handTorch.visible = true;
+    this.handTorch.rotation.set(0.06, 0.26, -0.1);
+    this.flashlight.position.set(-0.29, -0.245, -0.56);
+    this.lightTarget.position.set(0, 0, -10);
+    this.camera.fov = 72;
+    this.camera.updateProjectionMatrix();
+  }
+
+  /**
+   * VR: put the torch in a tracked hand (the right controller's grip), or
+   * back on the head when `grip` is null. The view-model hand is a left
+   * hand, so it is mirrored to sit in the right one.
+   */
+  setTorchHand(grip: THREE.Object3D | null) {
+    if (!this.vr) return;
+    (grip ?? this.camera).add(this.lightRig);
+    this.lightRig.position.set(0, grip ? 0 : -0.25, grip ? 0 : -0.25);
+    this.lightRig.quaternion.identity();
+    this.handTorch.position.set(0, 0, 0.02);
+    this.handTorch.rotation.set(0, 0, 0);
+    this.handTorch.scale.set(-1, 1, 1);
+    this.handTorch.visible = grip !== null;
+    this.flashlight.position.set(0, 0, -0.2);
+    this.lightTarget.position.set(0, 0, -10);
+  }
+
+  /** VR right stick: comfort snap-turn around the head, not the rig origin. */
+  snapTurn(angle: number) {
+    this.pendingSnap += angle;
+  }
+
   /* ------------------------------ input ------------------------------ */
 
   keyDown(code: string) {
@@ -321,6 +410,33 @@ export class Player {
   }
 
   update(dt: number, time: number) {
+    // --- VR: the headset is the truth for where you stand and look
+    const dolly = this.vr ? this.dolly : null;
+    const cl = this.camera.position; // local to the rig while in VR
+    let offX = 0, offZ = 0;
+    if (dolly) {
+      // Follow the head using the rig's yaw as it was last placed; a snap
+      // turn is applied only afterwards, so it pivots about the head.
+      const sY = Math.sin(this.vrYaw), cY = Math.cos(this.vrYaw);
+      offX = cl.x * cY + cl.z * sY;
+      offZ = -cl.x * sY + cl.z * cY;
+      if (this.vrRecenter > 0) {
+        // first frames of a session: put the rig so your head lands where
+        // the flat-screen player was standing
+        this.vrRecenter--;
+      } else {
+        // physically walking moves the head — follow it
+        this.pos.x = dolly.position.x + offX;
+        this.pos.z = dolly.position.z + offZ;
+      }
+      this.vrYaw += this.pendingSnap;
+      this.pendingSnap = 0;
+      this.qTmp.setFromAxisAngle(UP, this.vrYaw).multiply(this.camera.quaternion);
+      const dir = this.vTmp.set(0, 0, -1).applyQuaternion(this.qTmp);
+      this.yaw = Math.atan2(-dir.x, -dir.z);
+      this.pitch = Math.asin(Math.max(-1, Math.min(1, dir.y)));
+    }
+
     // --- movement intent (keys + virtual stick)
     let ix = 0, iz = 0;
     if (this.keys.has("KeyW") || this.keys.has("ArrowUp")) iz -= 1;
@@ -403,17 +519,29 @@ export class Player {
     const shX = (Math.random() - 0.5) * this.shake * 0.05;
     const shY = (Math.random() - 0.5) * this.shake * 0.05;
 
-    this.camera.position.set(
-      this.pos.x + bobX * Math.cos(this.yaw) + shX,
-      EYE_HEIGHT - this.crouch + bobY + breathe + shY,
-      this.pos.z + bobX * -Math.sin(this.yaw),
-    );
-    this.camera.rotation.set(this.pitch, this.yaw, 0);
+    if (dolly) {
+      // Rig follows the (collided) head; snap turns rotate about the head.
+      const sY = Math.sin(this.vrYaw), cY = Math.cos(this.vrYaw);
+      offX = cl.x * cY + cl.z * sY;
+      offZ = -cl.x * sY + cl.z * cY;
+      dolly.position.set(this.pos.x - offX, 0, this.pos.z - offZ);
+      dolly.rotation.set(0, this.vrYaw, 0);
+      dolly.updateMatrixWorld(true);
+      this.camera.getWorldPosition(this.head);
+    } else {
+      this.camera.position.set(
+        this.pos.x + bobX * Math.cos(this.yaw) + shX,
+        EYE_HEIGHT - this.crouch + bobY + breathe + shY,
+        this.pos.z + bobX * -Math.sin(this.yaw),
+      );
+      this.camera.rotation.set(this.pitch, this.yaw, 0);
+      this.head.copy(this.camera.position);
 
-    // --- flashlight rig lags the camera (heavy hand feel)
-    this.lightRig.position.copy(this.camera.position);
-    const targetQ = this.camera.quaternion;
-    this.lightRig.quaternion.slerp(targetQ, Math.min(1, dt * 11));
+      // --- flashlight rig lags the camera (heavy hand feel)
+      this.lightRig.position.copy(this.camera.position);
+      const targetQ = this.camera.quaternion;
+      this.lightRig.quaternion.slerp(targetQ, Math.min(1, dt * 11));
+    }
 
     // --- flashlight flicker driven by entity interference
     this.flickerTimer -= dt;
@@ -432,18 +560,27 @@ export class Player {
     // the torch so close surfaces stay textured instead of blowing out.
     const DIM_RANGE = 6.2;
     let aimDist = DIM_RANGE;
-    {
+    if (this.vr) {
+      this.flashlight.getWorldPosition(this.aimOrigin);
+      this.lightTarget.getWorldPosition(this.aimDir);
+      this.aimDir.sub(this.aimOrigin).normalize();
+    } else {
       const cosP = Math.cos(this.pitch);
-      const dx = -Math.sin(this.yaw) * cosP;
-      const dz = -Math.cos(this.yaw) * cosP;
+      this.aimOrigin.set(this.pos.x, EYE_HEIGHT - this.crouch, this.pos.z);
+      this.aimDir.set(-Math.sin(this.yaw) * cosP, Math.sin(this.pitch), -Math.cos(this.yaw) * cosP);
+    }
+    {
+      // march in 3D distance along the beam's horizontal footprint
+      const dx = this.aimDir.x;
+      const dz = this.aimDir.z;
       for (let d = 0.25; d < DIM_RANGE; d += 0.22) {
-        if (this.level.solidAtWorld(this.pos.x + dx * d, this.pos.z + dz * d)) {
+        if (this.level.solidAtWorld(this.aimOrigin.x + dx * d, this.aimOrigin.z + dz * d)) {
           aimDist = d;
           break;
         }
       }
-      const eyeY = EYE_HEIGHT - this.crouch;
-      const dirY = Math.sin(this.pitch);
+      const eyeY = this.aimOrigin.y;
+      const dirY = this.aimDir.y;
       if (dirY < -0.05) aimDist = Math.min(aimDist, eyeY / -dirY);
       else if (dirY > 0.05) aimDist = Math.min(aimDist, (WALL_H - eyeY) / dirY);
     }
@@ -459,9 +596,12 @@ export class Player {
       (this.flashlightOn ? 46 : 0) * this.flickerState * subtle * this.torchDim;
     // Skip the whole shadow-map render while the torch is off — it's the
     // single most expensive light and contributes nothing when dark.
-    this.flashlight.castShadow = this.flashlightOn;
+    // (Off in VR: a second shadow pass per eye is more than a Quest can pay.)
+    this.flashlight.castShadow = this.flashlightOn && !this.vr;
     const lensOn = this.flashlightOn ? this.flickerState : 0;
     this.lensMat.emissiveIntensity = 1.7 * lensOn;
+
+    if (this.vr) return; // no view-model sway, body or FOV kick in VR
 
     // --- torch hand: subtle independent micro-sway
     this.handTorch.position.set(

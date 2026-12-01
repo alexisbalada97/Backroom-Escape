@@ -14,6 +14,11 @@ export interface EntityContext {
   playerSneaking: boolean;
   flashlightOn: boolean;
   time: number;
+  /**
+   * Online: is ANY player watching it? (the host computes this across all
+   * survivors). Omitted in solo — derived from this one player instead.
+   */
+  observed?: boolean;
 }
 
 const ROAM_SPEED = 1.3;
@@ -260,7 +265,7 @@ export class Entity {
   }
 
   /** Straight-line visibility between entity and player (grid based). */
-  private hasLOS(target: THREE.Vector3): boolean {
+  hasLOS(target: THREE.Vector3): boolean {
     const a = this.level.cellOf(this.pos.x, this.pos.z);
     const b = this.level.cellOf(target.x, target.z);
     return this.level.lineOfSight(a.x, a.z, b.x, b.z);
@@ -274,12 +279,7 @@ export class Entity {
     const los = this.hasLOS(ctx.playerPos);
 
     // Is the player looking at me? (LOS + within view cone + lit)
-    // player->entity dot camDir, computed without allocating:
-    const facingDot = dist > 1e-6
-      ? -(ctx.camDir.x * toPlayer.x + ctx.camDir.y * toPlayer.y + ctx.camDir.z * toPlayer.z) / dist
-      : 1;
-    const observed =
-      los && dist < 24 && facingDot > 0.82 && (ctx.flashlightOn || dist < 7);
+    const observed = ctx.observed ?? this.watchedBy(ctx.playerPos, ctx.camDir, ctx.flashlightOn, los);
 
     if (los) {
       this.lastKnownPlayer.copy(ctx.playerPos);
@@ -391,6 +391,94 @@ export class Entity {
     }
 
     this.animate(dt, ctx, speed, dist);
+  }
+
+  /**
+   * Is a player at `pos`, looking along `camDir`, watching me?
+   * (LOS + inside the view cone + either torch-lit or close.)
+   */
+  watchedBy(
+    pos: THREE.Vector3,
+    camDir: THREE.Vector3,
+    flashlightOn: boolean,
+    los = this.hasLOS(pos),
+  ): boolean {
+    if (!los) return false;
+    const tx = pos.x - this.pos.x, ty = pos.y - this.pos.y, tz = pos.z - this.pos.z;
+    const dist = Math.hypot(tx, ty, tz);
+    if (dist >= 24) return false;
+    // player->entity dot camDir, computed without allocating
+    const facingDot = dist > 1e-6
+      ? -(camDir.x * tx + camDir.y * ty + camDir.z * tz) / dist
+      : 1;
+    return facingDot > 0.82 && (flashlightOn || dist < 7);
+  }
+
+  /**
+   * Online only: it just took someone. Vanish and resume roaming somewhere
+   * else — otherwise it would chain-kill a huddled group in one second.
+   */
+  afterKill() {
+    const c = this.level.randomOpenCell(this.rng, 8);
+    this.teleportToCell(c.x, c.z);
+    this.frozen = false;
+    this.observedTime = 0;
+    this.setState("roam");
+  }
+
+  /* --------------------------- online puppet --------------------------- */
+  // Guests don't simulate the Wanderer — they replay the host's copy.
+
+  private netTarget = { x: 0, z: 0, h: 0 };
+  private netSpeed = 0;
+
+  netSnapshot(): { st: string; x: number; z: number; h: number; fr: 0 | 1 } {
+    return {
+      st: this.state,
+      x: Math.round(this.pos.x * 100) / 100,
+      z: Math.round(this.pos.z * 100) / 100,
+      h: Math.round(this.heading * 1000) / 1000,
+      fr: this.frozen ? 1 : 0,
+    };
+  }
+
+  netApply(st: string, x: number, z: number, h: number, frozen: boolean) {
+    const s = st as EntityState;
+    if (s !== this.state) {
+      const prev = this.state;
+      this.state = s;
+      if (prev === "dormant") {
+        this.pos.set(x, 0, z);
+        this.heading = h;
+        this.root.visible = true;
+      }
+      if (s === "chase" && prev !== "chase") this.onScreech?.();
+    }
+    this.frozen = frozen;
+    this.netTarget.x = x;
+    this.netTarget.z = z;
+    this.netTarget.h = h;
+  }
+
+  puppet(dt: number, ctx: EntityContext) {
+    if (this.state === "dormant") return;
+    const ox = this.pos.x, oz = this.pos.z;
+    const t = this.netTarget;
+    if (Math.hypot(t.x - ox, t.z - oz) > 4) {
+      this.pos.set(t.x, 0, t.z); // relocation / teleport — snap
+    } else {
+      const k = Math.min(1, dt * 10);
+      this.pos.x += (t.x - ox) * k;
+      this.pos.z += (t.z - oz) * k;
+    }
+    let d = t.h - this.heading;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    this.heading += d * Math.min(1, dt * 10);
+    const moved = Math.hypot(this.pos.x - ox, this.pos.z - oz) / Math.max(dt, 1e-4);
+    this.netSpeed += (Math.min(6, moved) - this.netSpeed) * Math.min(1, dt * 8);
+    const dist = this.pos.distanceTo(ctx.playerPos);
+    this.animate(dt, ctx, this.frozen ? 0 : this.netSpeed, dist);
   }
 
   private relocateNear(playerPos: THREE.Vector3, minCells: number, maxCells: number) {

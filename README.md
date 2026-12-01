@@ -55,6 +55,59 @@ exists in landscape. Rendering runs at the device's native resolution
 Headphones strongly recommended. Each run generates a fresh maze from a new
 seed.
 
+### Virtual reality (Meta Quest 2 / 3 / Pro)
+
+Open the game's URL in the **Quest Browser** (it must be served over
+HTTPS — the Vercel deployment is). An **ENTER VR** button appears in the
+menu whenever the browser reports an immersive-VR headset.
+
+| Controller | Action |
+| --- | --- |
+| Left stick | Walk where you look — push it all the way to run |
+| Right stick | Snap turn 30° |
+| Trigger (either) | Interact — point the torch at a page / bottle / door |
+| A | Torch on/off |
+| X | Sneak toggle |
+
+The torch lives in your right hand; a small status card floats over your
+left hand (objective, pages, stamina, room). Room-scale walking collides
+with walls (the play space is pushed back instead of letting your head
+through). Post-processing doesn't run per-eye in WebXR, so in the headset
+fear is carried by exposure, haptics and audio instead of the VHS shader;
+the torch casts no shadows and only 6 of the 12 ceiling lights are real
+lights, to keep a Quest 2 near its 72 Hz. Dying or escaping ends the
+headset session and shows the normal result screen.
+
+### Online co-op (up to 4)
+
+**PLAY ONLINE → CREATE ROOM** gives a 5-character invite code; friends
+press **PLAY ONLINE**, type it and **JOIN**. The host presses **START
+RUN** and everyone drops into the same maze (works mixed: some in VR,
+some on desktop/phone).
+
+- Pages, almond water and the exit door are shared — the team collects
+  the 8 pages; each survivor must still walk out through the door.
+- One Wanderer for everyone. It hunts the nearest survivor (line of
+  sight counts double), and freezes if *anyone* is staring at it. After it
+  takes someone it vanishes and reappears elsewhere.
+- Online, pausing doesn't stop the world.
+- Cheats are disabled online.
+
+How it works: WebRTC peer-to-peer via [PeerJS](https://peerjs.com). The
+host's browser is the authoritative server (it runs the Wanderer's AI and
+validates every pickup); the free public PeerJS broker is only used to
+find each other by code. Consequences worth knowing:
+
+- **The host's tab must stay open and in the foreground** — if the host
+  leaves, the room ends for everyone; if their tab is backgrounded the
+  Wanderer stalls.
+- Some strict networks (corporate / some mobile carriers) block WebRTC;
+  PeerJS falls back to its public TURN relay, which is best-effort.
+- To use your own broker instead of `0.peerjs.com`, run a
+  [`peer`](https://github.com/peers/peerjs-server) server and build with
+  `NEXT_PUBLIC_PEER_HOST`, `NEXT_PUBLIC_PEER_PORT`, `NEXT_PUBLIC_PEER_PATH`
+  and `NEXT_PUBLIC_PEER_SECURE=0|1`.
+
 ### Dev cheats
 
 Type **`redrum`** at any point mid-run to unlock the cheat keys, then:
