@@ -136,6 +136,12 @@ export const CRYO = { radius: 5, slow: 0.45 };
 /* ------------------------------- gadgets ------------------------------- */
 
 export const BOMBER = { radius: 3.2 };
+/** warden's riot shield: damage from within ±60° of its facing is cut to 35% */
+export const WARDEN = { arc: Math.PI / 3, frontMult: 0.35 };
+/** sprocket: steals this share of a wallet (capped), then flees to a gate */
+export const SPROCKET = { share: 0.15, cap: 60, notice: 25 };
+/** colossus missiles: lobbed in an arc, area damage where they land */
+export const MISSILE = { every: 4.5, flight: 2.4, radius: 3, damage: 60, range: 26 };
 /** repair beam (free right hand + trigger, pointed at a defense): hp/s, and scrap per hp */
 export const REPAIR = { rate: 45, costPerHp: 0.12, range: 6 };
 /** blaster alt mode (right stick click): a close-range spread */
@@ -154,7 +160,9 @@ export const SHIELD = { radius: 5.5, pool: 350, regen: 22, regenDelay: 3 };
 
 /* ------------------------------- enemies ------------------------------ */
 
-export type EnemyKind = "crawler" | "walker" | "drone" | "brute" | "titan" | "gunner" | "bomber";
+export type EnemyKind =
+  | "crawler" | "walker" | "drone" | "brute" | "titan" | "gunner" | "bomber"
+  | "reaper" | "reaperHalf" | "warden" | "sprocket" | "colossus";
 
 export interface EnemyDef {
   kind: EnemyKind;
@@ -183,6 +191,15 @@ export const ENEMIES: Record<EnemyKind, EnemyDef> = {
   gunner: { kind: "gunner", hp: 80, speed: 1.8, damage: 10, attackEvery: 2.0, structureMult: 1, reward: 10, radius: 0.55, air: false, attackRange: 11 },
   // runs at the nearest player or defense and blows itself up — kill it at range
   bomber: { kind: "bomber", hp: 40, speed: 4.0, damage: 70, attackEvery: 1, structureMult: 1.5, reward: 7, radius: 0.5, air: false, attackRange: 1.4 },
+  // relentless skeleton: destroy it and the top half keeps crawling at you
+  reaper: { kind: "reaper", hp: 100, speed: 1.5, damage: 16, attackEvery: 1.0, structureMult: 1.2, reward: 14, radius: 0.55, air: false, attackRange: 1.4 },
+  reaperHalf: { kind: "reaperHalf", hp: 40, speed: 0.8, damage: 10, attackEvery: 0.8, structureMult: 1, reward: 6, radius: 0.5, air: false, attackRange: 1.2 },
+  // riot unit: its shield soaks most damage from the front — flank it, arc it, blow it up
+  warden: { kind: "warden", hp: 190, speed: 1.3, damage: 26, attackEvery: 1.2, structureMult: 1.4, reward: 20, radius: 0.75, air: false, attackRange: 1.6 },
+  // little thief: runs at you, grabs scrap, bolts for the gate. Kill it to get the scrap back
+  sprocket: { kind: "sprocket", hp: 45, speed: 5.2, damage: 0, attackEvery: 1, structureMult: 0, reward: 8, radius: 0.4, air: false, attackRange: 1.0 },
+  // siege walker: lobs missiles at defenses and players from range
+  colossus: { kind: "colossus", hp: 3200, speed: 0.75, damage: 90, attackEvery: 2.2, structureMult: 2.2, reward: 280, radius: 2.0, air: false, attackRange: 3.0 },
   titan: { kind: "titan", hp: 5200, speed: 0.85, damage: 130, attackEvery: 2.1, structureMult: 2.5, reward: 300, radius: 1.7, air: false, attackRange: 2.6 },
 };
 
@@ -220,9 +237,11 @@ export const WAVES: WaveGroup[][] = [
   [
     { kind: "crawler", count: 12, every: 1.0, delay: 0 },
     { kind: "gunner", count: 3, every: 4, delay: 6 },
+    { kind: "sprocket", count: 2, every: 6, delay: 10 },
   ],
   [
     { kind: "walker", count: 10, every: 1.8, delay: 0 },
+    { kind: "reaper", count: 2, every: 6, delay: 6 },
     { kind: "drone", count: 6, every: 2.5, delay: 8 },
     { kind: "crawler", drop: true, per: 3, count: 2, every: 6, delay: 10 },
   ],
@@ -234,6 +253,8 @@ export const WAVES: WaveGroup[][] = [
   ],
   [
     { kind: "walker", count: 12, every: 1.4, delay: 0 },
+    { kind: "warden", count: 2, every: 7, delay: 3 },
+    { kind: "sprocket", count: 2, every: 6, delay: 8 },
     { kind: "drone", count: 8, every: 1.8, delay: 5 },
     { kind: "gunner", drop: true, per: 2, count: 3, every: 5, delay: 8 },
     { kind: "brute", count: 2, every: 10, delay: 14 },
@@ -246,6 +267,8 @@ export const WAVES: WaveGroup[][] = [
   ],
   [
     { kind: "walker", count: 18, every: 1.1, delay: 0 },
+    { kind: "reaper", count: 5, every: 4, delay: 2 },
+    { kind: "warden", count: 3, every: 6, delay: 10 },
     { kind: "drone", count: 10, every: 1.5, delay: 4 },
     { kind: "gunner", count: 6, every: 2.5, delay: 6 },
     { kind: "crawler", drop: true, per: 4, count: 4, every: 5, delay: 10 },
@@ -258,7 +281,10 @@ export const WAVES: WaveGroup[][] = [
     { kind: "brute", count: 4, every: 6, delay: 12 },
   ],
   [
-    { kind: "walker", count: 22, every: 0.9, delay: 0 },
+    { kind: "colossus", count: 1, every: 1, delay: 6 },
+    { kind: "walker", count: 18, every: 0.9, delay: 0 },
+    { kind: "warden", count: 4, every: 5, delay: 4 },
+    { kind: "sprocket", count: 4, every: 4, delay: 8 },
     { kind: "drone", count: 12, every: 1.2, delay: 4 },
     { kind: "gunner", count: 8, every: 2, delay: 5 },
     { kind: "brute", drop: true, per: 1, count: 5, every: 4, delay: 8 },

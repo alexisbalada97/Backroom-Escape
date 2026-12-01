@@ -3,7 +3,7 @@ import { VRRig } from "../../shared/vr";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import {
   BATON, BLASTER, SHOP_ORDER, SPRINT_SPEED, STRUCTURES, StructureKind, WALK_SPEED, WAVES,
-  CORE_HP, PLAYER_HP, BUILD_TIME,
+  CORE_HP, PLAYER_HP, BUILD_TIME, WARDEN,
 } from "./config";
 import { World, Phase, toCell, cellX, cellZ, hitSphere, Enemy, PlayerState, RESPAWN_POS, WorldEvent, Structure, handlePos, isBehind } from "./world";
 import type { NetSession } from "../../shared/net";
@@ -125,6 +125,7 @@ export class DefenseEngine {
   private scatter = false;
   /** seconds of overcharge left (picked-up cell: faster, no heat) */
   private overcharge = 0;
+  private shieldTipShown = false;
   private cellMesh: THREE.InstancedMesh;
   private cellMat = new THREE.Matrix4();
   /** left-hand energy shield (VR): raised while the free left hand holds grip */
@@ -1469,6 +1470,19 @@ export class DefenseEngine {
 
   /** my blaster/baton hit a robot (guests tell the host; it owns the robot) */
   private hitEnemy(e: Enemy, amount: number, knock?: THREE.Vector3) {
+    // a warden's shield eats shots from the front — checked here so guests feel it too
+    if (this.world.wardenBlocks(e, this.me.pos)) {
+      amount *= WARDEN.frontMult;
+      knock = undefined;
+      const at = new THREE.Vector3(e.pos.x + Math.sin(e.yaw) * 0.7, 1.3, e.pos.z + Math.cos(e.yaw) * 0.7);
+      this.fx.burst(at, 8, 0xffa040, 4, 0.25);
+      this.audio.play("melee", at, 0.5);
+      if (this.inVR) this.pulse("right", 0.25, 30);
+      if (!this.shieldTipShown) {
+        this.shieldTipShown = true;
+        this.toast("SHIELDED — FLANK IT, ZAP IT WITH TESLA OR BLOW IT UP", 3);
+      }
+    }
     this.cb.onHitMarker?.(e.hp - amount <= 0 ? "kill" : "hit");
     if (this.isGuest) {
       e.flash = 1;
@@ -1546,6 +1560,22 @@ export class DefenseEngine {
         this.audio.play("waveClear", undefined, 0.7);
         this.toast("OVERCHARGED — RAPID FIRE, NO HEAT", 2.5);
         if (this.inVR) this.pulse("both", 0.6, 150);
+        break;
+      case "blocked":
+        this.fx.burst(ev.at, 5, 0xffa040, 3, 0.2);
+        break;
+      case "stolen":
+        if (ev.id === this.myId) {
+          this.toast(`A SPROCKET STOLE ${ev.amount} SCRAP — KILL IT BEFORE IT REACHES A GATE!`, 3.5);
+          this.audio.play("coreHit", undefined, 0.6);
+          if (this.inVR) this.pulse("both", 0.7, 120);
+        } else this.toast(`SPROCKET ROBBED ${this.nameOf(ev.id)} — STOP IT!`, 2.5);
+        break;
+      case "recovered":
+        if (ev.id === this.myId) {
+          this.toast(`+${ev.amount} SCRAP RECOVERED`, 2);
+          this.audio.play("waveClear", undefined, 0.4);
+        } else this.toast(`${this.nameOf(ev.id)}'S ${ev.amount} SCRAP RECOVERED`, 2);
         break;
       case "stomp": {
         // a ring of dust racing outward + a ground shake you feel in both hands
@@ -1631,16 +1661,24 @@ export class DefenseEngine {
         this.vrRecenter = 2;
         this.toast("BACK ONLINE", 1.5);
         break;
-      case "waveStart":
+      case "waveStart": {
         this.audio.play("waveStart");
+        const has = (k: string) => WAVES[ev.wave - 1]?.some((g) => g.kind === k);
+        const sub = ev.wave === WAVES.length ? "THE TITAN IS COMING"
+          : has("colossus") ? "SIEGE WALKER — MOVE OUT OF THE ORANGE RINGS"
+          : has("warden") ? "RIOT SHIELDS — HIT THEM FROM THE SIDE"
+          : has("reaper") ? "REAPERS — THEY DON'T STAY DOWN"
+          : has("sprocket") ? "THIEVES — GUARD YOUR SCRAP"
+          : "MACHINES INBOUND";
         this.cb.onBanner?.(
           ev.wave === WAVES.length ? "FINAL WAVE" : `WAVE ${ev.wave}`,
-          ev.wave === WAVES.length ? "THE TITAN IS COMING" : "MACHINES INBOUND",
+          sub,
           "alert",
         );
         // desktop gets the big banner; the headset gets it on the message strip
-        if (this.inVR) this.vr.hud.show([`WAVE ${ev.wave}/${WAVES.length}`, ev.wave === WAVES.length ? "THE TITAN IS COMING" : "MACHINES INBOUND"], 4);
+        if (this.inVR) this.vr.hud.show([`WAVE ${ev.wave}/${WAVES.length}`, sub], 4);
         break;
+      }
       case "waveClear":
         this.audio.play("waveClear");
         if (ev.wave < WAVES.length) this.cb.onBanner?.(`WAVE ${ev.wave} CLEARED`, `+${ev.bonus} SCRAP`, "good");

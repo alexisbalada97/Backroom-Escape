@@ -2,7 +2,7 @@ import * as THREE from "three";
 import {
   CELL, GRID, HALF, CORE_HP, START_SCRAP, BUILD_TIME, WAVE_BONUS_BASE, WAVE_BONUS_PER,
   ENEMIES, EnemyDef, EnemyKind, HP_SCALE_PER_WAVE, WAVES, STRUCTURES, StructureKind,
-  TURRET, TESLA, SHIELD, SENTRY, RAILGUN, MINE, CRYO, GRENADE, BOLT, POD, BOMBER, OVERCHARGE, REPAIR, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
+  TURRET, TESLA, SHIELD, SENTRY, RAILGUN, MINE, CRYO, GRENADE, BOLT, POD, BOMBER, OVERCHARGE, REPAIR, WARDEN, SPROCKET, MISSILE, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
   teamScale,
 } from "./config";
 
@@ -77,13 +77,16 @@ export type WorldEvent =
   | { t: "overcharge"; id: number }
   | { t: "parry"; id: number }
   | { t: "stomp"; at: THREE.Vector3 }
+  | { t: "blocked"; at: THREE.Vector3 }
+  | { t: "stolen"; id: number; amount: number }
+  | { t: "recovered"; id: number; amount: number }
   | { t: "won" }
   | { t: "lost" };
 
 /** something flying: a gunner's bolt (hurts players/structures) or a player's grenade */
 export interface Projectile {
   id: number;
-  kind: "bolt" | "grenade";
+  kind: "bolt" | "grenade" | "missile";
   /** a bolt sent back by a hand shield: now it hurts robots, not people */
   reflected?: boolean;
   pos: THREE.Vector3;
@@ -213,6 +216,11 @@ export function hitSphere(e: Enemy): { y: number; r: number } {
     case "titan": return { y: 2.7, r: 1.9 };
     case "gunner": return { y: 1.15, r: 0.7 };
     case "bomber": return { y: 0.45, r: 0.55 };
+    case "reaper": return { y: 1.2, r: 0.65 };
+    case "reaperHalf": return { y: 0.35, r: 0.5 };
+    case "warden": return { y: 1.3, r: 0.85 };
+    case "sprocket": return { y: 0.45, r: 0.45 };
+    case "colossus": return { y: 3.0, r: 2.3 };
   }
 }
 
@@ -228,6 +236,8 @@ export class World {
   /** structure index per cell (-1 = none) */
   private occ = new Int32Array(GRID * GRID).fill(-1);
   readonly flow = new Float64Array(GRID * GRID);
+  /** distance to the nearest gate, around rocks AND structures (sprockets running off) */
+  private escape = new Float64Array(GRID * GRID);
   private flowDirty = true;
 
   enemies: Enemy[] = [];
@@ -460,8 +470,22 @@ export class World {
     return null;
   }
 
-  damageEnemy(e: Enemy, amount: number, knock?: THREE.Vector3) {
+  /** does this warden's shield face `from`? (front ±60°) */
+  wardenBlocks(e: Enemy, from: THREE.Vector3) {
+    if (e.def.kind !== "warden") return false;
+    let d = Math.atan2(from.x - e.pos.x, from.z - e.pos.z) - e.yaw;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    return Math.abs(d) < WARDEN.arc;
+  }
+
+  /** `from`: where the shot came from — wardens shrug off hits on their shield */
+  damageEnemy(e: Enemy, amount: number, knock?: THREE.Vector3, from?: THREE.Vector3) {
     if (!e.alive) return;
+    if (from && this.wardenBlocks(e, from)) {
+      amount *= WARDEN.frontMult;
+      this.events.push({ t: "blocked", at: new THREE.Vector3(e.pos.x + Math.sin(e.yaw) * 0.7, 1.3, e.pos.z + Math.cos(e.yaw) * 0.7) });
+    }
     e.hp -= amount;
     e.flash = 1;
     if (knock && !e.def.air && e.def.kind !== "titan") {
@@ -557,6 +581,20 @@ export class World {
 
   private killEnemy(e: Enemy) {
     e.alive = false;
+    if (e.def.kind === "reaper") {
+      // it isn't over: the top half drags itself on
+      this.spawn("reaperHalf", e.pos.clone());
+      const half = this.enemies[this.enemies.length - 1];
+      half.pos.copy(e.pos);
+      half.yaw = e.yaw;
+    }
+    const loot = this.stolen.get(e.id);
+    if (loot) {
+      this.stolen.delete(e.id);
+      const victim = this.players.get(loot.from);
+      if (victim) victim.scrap += loot.amount;
+      this.events.push({ t: "recovered", id: loot.from, amount: Math.round(loot.amount) });
+    }
     if (Math.random() < OVERCHARGE.chance * (e.def.kind === "brute" || e.def.kind === "titan" ? 6 : 1)) {
       this.cells.push({ id: this.nextId++, pos: new THREE.Vector3(e.pos.x, 0.35, e.pos.z), life: OVERCHARGE.life });
     }
@@ -742,6 +780,8 @@ export class World {
     const def = e.def;
     if (def.kind === "bomber" && this.bomberRun(e, dt)) return;
     if (def.kind === "titan") this.titanAbilities(e);
+    if (def.kind === "colossus") this.colossusFire(e);
+    if (def.kind === "sprocket" && this.sprocketRun(e, dt)) return;
     if (def.kind === "gunner" && this.gunnerFire(e, dt)) {
       this.collide(e.pos, def.radius * 0.8);
       return;
@@ -918,7 +958,7 @@ export class World {
     const muzzle = new THREE.Vector3(s.pos.x + Math.sin(s.aim) * 0.7, 1.35, s.pos.z + Math.cos(s.aim) * 0.7);
     const hs = hitSphere(t);
     this.events.push({ t: "tracer", from: muzzle, to: new THREE.Vector3(t.pos.x, hs.y, t.pos.z), kind: "turret" });
-    this.damageEnemy(t, TURRET.damage);
+    this.damageEnemy(t, TURRET.damage, undefined, s.pos);
   }
 
   private updateTesla(s: Structure) {
@@ -978,7 +1018,7 @@ export class World {
     s.cd = 1 / SENTRY.rate;
     const muzzle = new THREE.Vector3(s.pos.x + Math.sin(s.aim) * 0.6, 1.0, s.pos.z + Math.cos(s.aim) * 0.6);
     this.events.push({ t: "tracer", from: muzzle, to: new THREE.Vector3(best.pos.x, hitSphere(best).y, best.pos.z), kind: "turret" });
-    this.damageEnemy(best, SENTRY.damage);
+    this.damageEnemy(best, SENTRY.damage, undefined, s.pos);
   }
 
   /** railgun: never turns; when anything is on its line, one piercing shot down it */
@@ -1001,7 +1041,7 @@ export class World {
     const from = new THREE.Vector3(s.pos.x + fx * 0.9, 1.1, s.pos.z + fz * 0.9);
     const to = new THREE.Vector3(s.pos.x + fx * RAILGUN.range, 1.1, s.pos.z + fz * RAILGUN.range);
     this.events.push({ t: "rail", from, to });
-    for (const e of onLine) this.damageEnemy(e, RAILGUN.damage, new THREE.Vector3(fx, 0, fz).multiplyScalar(2));
+    for (const e of onLine) this.damageEnemy(e, RAILGUN.damage, new THREE.Vector3(fx, 0, fz).multiplyScalar(2), s.pos);
   }
 
   /** mine: a ground robot steps close → one big blast, mine gone */
@@ -1148,6 +1188,96 @@ export class World {
     }
   }
 
+  /* ---------------------------- special robots ---------------------------- */
+
+  /** sprocket loot in flight: robot id → whose scrap and how much */
+  private stolen = new Map<number, { from: number; amount: number }>();
+
+  /** sprocket: grab scrap from the richest nearby survivor, then run for a gate */
+  private sprocketRun(e: Enemy, dt: number): boolean {
+    const loot = this.stolen.get(e.id);
+    let tx: number, tz: number;
+    if (loot) {
+      // fleeing: downhill on the escape field; reaching a gate means the scrap is gone
+      if (this.flowDirty) this.computeFlow();
+      const c = toCell(e.pos.x, e.pos.z);
+      const here = inside(c.gx, c.gz) ? this.escape[c.gz * GRID + c.gx] : Infinity;
+      if (here <= 0.5) {
+        e.alive = false;
+        this.stolen.delete(e.id);
+        return true;
+      }
+      let best = here, bx = c.gx, bz = c.gz;
+      for (const [dx, dz] of NEIGH) {
+        const nx = c.gx + dx, nz = c.gz + dz;
+        if (!inside(nx, nz)) continue;
+        if (dx && dz && (this.tile(c.gx + dx, c.gz) === ROCK || this.tile(c.gx, c.gz + dz) === ROCK)) continue;
+        const f = this.escape[nz * GRID + nx];
+        if (f < best) { best = f; bx = nx; bz = nz; }
+      }
+      if (!isFinite(best)) {
+        // boxed in by defenses: nowhere to go, just cower (and get shot)
+        e.attacking = false;
+        return true;
+      }
+      tx = cellX(bx); tz = cellZ(bz);
+    } else {
+      let target: PlayerState | null = null;
+      let best = SPROCKET.notice;
+      for (const p of this.players.values()) {
+        if (!p.alive || !p.present || p.scrap < 10) continue;
+        const d = Math.hypot(p.pos.x - e.pos.x, p.pos.z - e.pos.z);
+        if (d < best) { best = d; target = p; }
+      }
+      // nobody worth robbing nearby, or the mark is far: travel the normal paths
+      if (!target || best > 7) return false;
+      if (best < e.def.attackRange) {
+        const amount = Math.min(SPROCKET.cap, target.scrap * SPROCKET.share);
+        target.scrap -= amount;
+        this.stolen.set(e.id, { from: target.id, amount });
+        this.events.push({ t: "stolen", id: target.id, amount: Math.round(amount) });
+        return true;
+      }
+      tx = target.pos.x; tz = target.pos.z;
+    }
+    const dx = tx - e.pos.x, dz = tz - e.pos.z, d = Math.hypot(dx, dz) || 1;
+    const sp = e.def.speed * this.chill(e) * (loot ? 1.15 : 1);
+    e.yaw = turnTo(e.yaw, Math.atan2(dx, dz), dt * 10);
+    e.pos.x += ((dx / d) * sp + e.vel.x) * dt;
+    e.pos.z += ((dz / d) * sp + e.vel.z) * dt;
+    e.phase += dt * sp * 3;
+    e.attacking = false;
+    this.collide(e.pos, e.def.radius * 0.8);
+    return true;
+  }
+
+  /** colossus: every few seconds, a missile lobbed at a defense or a survivor */
+  private missileCd = new Map<number, number>();
+  private colossusFire(e: Enemy) {
+    const next = this.missileCd.get(e.id) ?? this.time + 3;
+    if (!this.missileCd.has(e.id)) this.missileCd.set(e.id, next);
+    if (this.time < next) return;
+    this.missileCd.set(e.id, this.time + MISSILE.every);
+    // prefer a survivor in range, else the nearest defense, else the core
+    let target: THREE.Vector3 | null = null;
+    const near = this.nearestPlayer(e.pos.x, e.pos.z);
+    if (near.p && near.d < MISSILE.range) target = near.p.pos.clone();
+    if (!target) {
+      let bd = MISSILE.range;
+      for (const st of this.structures) {
+        if (!st.alive) continue;
+        const d = Math.hypot(st.pos.x - e.pos.x, st.pos.z - e.pos.z);
+        if (d < bd) { bd = d; target = st.pos.clone(); }
+      }
+    }
+    if (!target) target = new THREE.Vector3(0, 0, 0);
+    const from = new THREE.Vector3(e.pos.x + Math.sin(e.yaw) * 0.5, 4.2, e.pos.z + Math.cos(e.yaw) * 0.5);
+    const T = MISSILE.flight;
+    // ballistic: land on the target after T seconds
+    const vel = new THREE.Vector3((target.x - from.x) / T, (0 - from.y + 0.5 * 9.8 * T * T) / T, (target.z - from.z) / T);
+    this.projectiles.push({ id: this.nextId++, kind: "missile", pos: from, vel, life: T + 1, alive: true });
+  }
+
   /** overcharge cells: walk over one to grab it */
   private updateCells(dt: number) {
     for (const c of this.cells) {
@@ -1197,10 +1327,17 @@ export class World {
     for (const pr of this.projectiles) {
       if (!pr.alive) continue;
       pr.life -= dt;
-      if (pr.kind === "grenade") pr.vel.y -= 9.8 * dt;
+      if (pr.kind === "grenade" || pr.kind === "missile") pr.vel.y -= 9.8 * dt;
       pr.pos.addScaledVector(pr.vel, dt);
       const c = toCell(pr.pos.x, pr.pos.z);
       const wall = pr.pos.y < 2.4 && (this.tile(c.gx, c.gz) === ROCK || Math.abs(pr.pos.x) > HALF || Math.abs(pr.pos.z) > HALF);
+      if (pr.kind === "missile") {
+        if (pr.pos.y <= 0.1 || wall || pr.life <= 0) {
+          pr.alive = false;
+          this.blast(pr.pos.clone().setY(0.4), MISSILE.radius, MISSILE.damage, true);
+        }
+        continue;
+      }
       if (pr.kind === "grenade") {
         let hitEnemy = false;
         for (const e of this.enemies) {
@@ -1313,18 +1450,20 @@ export class World {
   /** Dijkstra from the core outward. Rocks are walls, structures are "expensive". */
   private computeFlow() {
     this.flowDirty = false;
+    const core: number[] = [];
+    for (let i = 0; i < GRID * GRID; i++) if (this.tiles[i] === CORE) core.push(i);
+    this.fillFlow(this.flow, core, false);
+    // the way out, for thieves: gates are the sinks, anything built is a wall
+    this.fillFlow(this.escape, GATES.map((g) => g.gz * GRID + g.gx), true);
+  }
+
+  private fillFlow(dist: Float64Array, seeds: number[], solid: boolean) {
     const N = GRID * GRID;
-    const dist = this.flow;
     dist.fill(Infinity);
     const heap = new MinHeap();
-    for (let gz = 0; gz < GRID; gz++) {
-      for (let gx = 0; gx < GRID; gx++) {
-        const t = this.tiles[gz * GRID + gx];
-        if (t === CORE) {
-          dist[gz * GRID + gx] = 0;
-          heap.push(gz * GRID + gx, 0);
-        }
-      }
+    for (const i of seeds) {
+      dist[i] = 0;
+      heap.push(i, 0);
     }
     while (heap.size) {
       const [i, d] = heap.pop();
@@ -1337,7 +1476,9 @@ export class World {
         const t = this.tiles[ni];
         if (t === ROCK || t === SHOP || t === CORE) continue;
         if (dx && dz && (this.tile(gx + dx, gz) === ROCK || this.tile(gx, gz + dz) === ROCK)) continue;
-        const cost = w + (this.occ[ni] >= 0 && this.structures[this.occ[ni]]?.kind !== "mine" ? STRUCTURE_COST : 0);
+        const built = this.occ[ni] >= 0 && this.structures[this.occ[ni]]?.kind !== "mine";
+        if (built && solid) continue;
+        const cost = w + (built ? STRUCTURE_COST : 0);
         const nd = d + cost;
         if (nd < dist[ni]) {
           dist[ni] = nd;
