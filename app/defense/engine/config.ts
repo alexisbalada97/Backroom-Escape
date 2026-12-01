@@ -54,7 +54,7 @@ export const BATON = {
 
 /* -------------------------------- shop -------------------------------- */
 
-export type StructureKind = "barricade" | "turret" | "sentry" | "railgun" | "tesla" | "shield" | "mine";
+export type StructureKind = "barricade" | "turret" | "sentry" | "railgun" | "tesla" | "shield" | "mine" | "cryo";
 
 export interface StructureDef {
   kind: StructureKind;
@@ -100,6 +100,13 @@ export const STRUCTURES: Record<StructureKind, StructureDef> = {
     cost: 210,
     hp: 240,
   },
+  cryo: {
+    kind: "cryo",
+    name: "CRYO",
+    blurb: "slows everything within 5 m",
+    cost: 130,
+    hp: 220,
+  },
   mine: {
     kind: "mine",
     name: "MINE",
@@ -116,7 +123,7 @@ export const STRUCTURES: Record<StructureKind, StructureDef> = {
   },
 };
 
-export const SHOP_ORDER: StructureKind[] = ["barricade", "turret", "sentry", "railgun", "tesla", "shield", "mine"];
+export const SHOP_ORDER: StructureKind[] = ["barricade", "turret", "sentry", "railgun", "tesla", "shield", "mine", "cryo"];
 
 export const TURRET = { range: 13, rate: 4, damage: 6 };
 /** sentry: can only turn ±90° from where it was placed facing */
@@ -124,6 +131,7 @@ export const SENTRY = { range: 15, rate: 7, damage: 6, arc: Math.PI / 2 };
 /** railgun: never turns — fires down its facing, piercing everything on the line */
 export const RAILGUN = { range: 34, interval: 2.4, damage: 150, width: 0.9 };
 export const MINE = { trigger: 1.3, radius: 3.4, damage: 190 };
+export const CRYO = { radius: 5, slow: 0.45 };
 
 /* ------------------------------- gadgets ------------------------------- */
 

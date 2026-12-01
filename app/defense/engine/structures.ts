@@ -4,7 +4,7 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 
 const rbox = (w: number, h: number, d: number, r = 0.04) =>
   new RoundedBoxGeometry(w, h, d, 2, Math.min(r, w / 2.2, h / 2.2, d / 2.2));
-import { SHIELD, SENTRY, RAILGUN, StructureKind } from "./config";
+import { SHIELD, SENTRY, RAILGUN, CRYO, StructureKind } from "./config";
 
 /** Meshes for placed defenses, plus the placement ghost. */
 
@@ -211,6 +211,38 @@ export function buildModel(kind: StructureKind): { root: THREE.Group; head?: THR
     );
     line.position.set(0, 0.02, RAILGUN.range / 2 + 0.5);
     root.add(line);
+    return { root, glow };
+  }
+  if (kind === "cryo") {
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.58, 0.3, 8), dark);
+    base.position.y = 0.15;
+    const glow = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x9fe8ff, emissiveIntensity: 1.6 });
+    const pylon = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.16, 1.3, 8), steel);
+    pylon.position.y = 0.95;
+    root.add(base, pylon);
+    // ice crystals around the pylon
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2;
+      const shard = new THREE.Mesh(new THREE.OctahedronGeometry(0.13, 0), glow);
+      shard.position.set(Math.sin(a) * 0.28, 0.6 + (i % 2) * 0.45, Math.cos(a) * 0.28);
+      shard.scale.set(0.6, 1.8, 0.6);
+      root.add(shard);
+    }
+    const top = new THREE.Mesh(new THREE.IcosahedronGeometry(0.18, 0), glow);
+    top.position.y = 1.72;
+    root.add(top);
+    // frost field on the floor
+    const field = new THREE.Mesh(
+      new THREE.RingGeometry(CRYO.radius - 0.15, CRYO.radius, 48).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x9fe8ff, transparent: true, opacity: 0.25, depthWrite: false, fog: false }),
+    );
+    field.position.y = 0.03;
+    const fill = new THREE.Mesh(
+      new THREE.CircleGeometry(CRYO.radius, 48).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x9fe8ff, transparent: true, opacity: 0.04, depthWrite: false, fog: false }),
+    );
+    fill.position.y = 0.025;
+    root.add(field, fill);
     return { root, glow };
   }
   if (kind === "mine") {

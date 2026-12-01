@@ -2,7 +2,7 @@ import * as THREE from "three";
 import {
   CELL, GRID, HALF, CORE_HP, START_SCRAP, BUILD_TIME, WAVE_BONUS_BASE, WAVE_BONUS_PER,
   ENEMIES, EnemyDef, EnemyKind, HP_SCALE_PER_WAVE, WAVES, STRUCTURES, StructureKind,
-  TURRET, TESLA, SHIELD, SENTRY, RAILGUN, MINE, GRENADE, BOLT, POD, BOMBER, OVERCHARGE, REPAIR, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
+  TURRET, TESLA, SHIELD, SENTRY, RAILGUN, MINE, CRYO, GRENADE, BOLT, POD, BOMBER, OVERCHARGE, REPAIR, PLAYER_HP, PLAYER_REGEN, PLAYER_REGEN_DELAY, RESPAWN_TIME,
   teamScale,
 } from "./config";
 
@@ -162,7 +162,7 @@ export function newPlayer(id: number): PlayerState {
     lastHit: -100,
     present: true,
     scrap: START_SCRAP,
-    inventory: { barricade: 0, turret: 0, sentry: 0, railgun: 0, tesla: 0, shield: 0, mine: 0 },
+    inventory: { barricade: 0, turret: 0, sentry: 0, railgun: 0, tesla: 0, shield: 0, mine: 0, cryo: 0 },
     carrying: null,
     grenades: 1,
     headY: 1.7,
@@ -692,8 +692,9 @@ export class World {
       mx = -e.pos.z / d * 0.5;
       mz = e.pos.x / d * 0.5;
     }
-    e.pos.x += (mx * e.def.speed + e.vel.x) * dt;
-    e.pos.z += (mz * e.def.speed + e.vel.z) * dt;
+    const sp = e.def.speed * this.chill(e);
+    e.pos.x += (mx * sp + e.vel.x) * dt;
+    e.pos.z += (mz * sp + e.vel.z) * dt;
     e.pos.y = 3.4 + Math.sin(this.time * 2 + e.id) * 0.25;
     e.yaw = Math.atan2(-e.pos.x, -e.pos.z);
     e.phase += dt * 10;
@@ -791,9 +792,10 @@ export class World {
       const d = Math.hypot(dx, dz) || 1;
       const want = Math.atan2(dx, dz);
       e.yaw = turnTo(e.yaw, want, dt * 7);
-      e.pos.x += ((dx / d) * def.speed + e.vel.x) * dt;
-      e.pos.z += ((dz / d) * def.speed + e.vel.z) * dt;
-      e.phase += dt * def.speed * 2.6;
+      const sp = def.speed * this.chill(e);
+      e.pos.x += ((dx / d) * sp + e.vel.x) * dt;
+      e.pos.z += ((dz / d) * sp + e.vel.z) * dt;
+      e.phase += dt * sp * 2.6;
     }
     this.collide(e.pos, def.radius * 0.8);
   }
@@ -933,6 +935,14 @@ export class World {
     while (d > Math.PI) d -= Math.PI * 2;
     while (d < -Math.PI) d += Math.PI * 2;
     return d;
+  }
+
+  /** speed multiplier from cryo fields (they don't stack) */
+  chill(e: Enemy) {
+    for (const st of this.structures) {
+      if (st.alive && st.kind === "cryo" && Math.hypot(st.pos.x - e.pos.x, st.pos.z - e.pos.z) < CRYO.radius) return CRYO.slow;
+    }
+    return 1;
   }
 
   /** sentry: like a turret, but only within ±90° of where it was placed facing */
@@ -1080,9 +1090,10 @@ export class World {
     }
     const dx = tx - e.pos.x, dz = tz - e.pos.z, d = Math.hypot(dx, dz) || 1;
     e.yaw = turnTo(e.yaw, Math.atan2(dx, dz), dt * 10);
-    e.pos.x += ((dx / d) * e.def.speed + e.vel.x) * dt;
-    e.pos.z += ((dz / d) * e.def.speed + e.vel.z) * dt;
-    e.phase += dt * e.def.speed * 3;
+    const sp = e.def.speed * this.chill(e);
+    e.pos.x += ((dx / d) * sp + e.vel.x) * dt;
+    e.pos.z += ((dz / d) * sp + e.vel.z) * dt;
+    e.phase += dt * sp * 3;
     e.attacking = false;
     this.collide(e.pos, e.def.radius * 0.8);
     return true;

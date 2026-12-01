@@ -21,7 +21,7 @@ type Item = { a: ShopAction; x: number; y: number; w: number; h: number };
 const ITEMS: Item[] = [
   ...SHOP_ORDER.map((kind) => ({ t: "buy" as const, kind })),
   { t: "grenades" as const },
-].map((a, i) => ({ a, x: 40 + (i % 2) * 482, y: 104 + Math.floor(i / 2) * 112, w: 462, h: 100 }));
+].map((a, i) => ({ a, x: 40 + (i % 2) * 482, y: 100 + Math.floor(i / 2) * 92, w: 462, h: 86 }));
 const ROWS = ITEMS; // (kept name for the "step closer" overlay below)
 const WAVE_BTN = { x: 40, y: 572, w: W - 80, h: 84 };
 
@@ -117,17 +117,17 @@ export class ShopPanel {
       g.strokeStyle = hot ? "#e8c040" : "rgba(120,200,255,0.25)";
       g.lineWidth = hot ? 4 : 2;
       g.stroke();
-      clipped(g, r.x + 10, r.y + 12, 76, 76, 10);
+      clipped(g, r.x + 8, r.y + 8, 70, 70, 10);
       g.fillStyle = afford ? "rgba(64,224,255,0.12)" : "rgba(255,255,255,0.04)";
       g.fill();
-      drawIcon(g, isG ? "grenades" : kind!, r.x + 48, r.y + 50, afford ? "#bfe9ff" : "#4c5d66");
+      drawIcon(g, isG ? "grenades" : kind!, r.x + 43, r.y + 43, afford ? "#bfe9ff" : "#4c5d66");
       g.textAlign = "left";
       g.fillStyle = afford ? "#e8f8ff" : "#5d7380";
       g.font = "bold 30px monospace";
-      g.fillText(name, r.x + 100, r.y + 30);
+      g.fillText(name, r.x + 92, r.y + 26);
       g.font = "20px monospace";
       g.fillStyle = afford ? "rgba(191,233,255,0.65)" : "#4c5d66";
-      g.fillText(blurb, r.x + 100, r.y + 64, r.w - 110);
+      g.fillText(blurb, r.x + 92, r.y + 58, r.w - 100);
       g.textAlign = "right";
       g.font = "bold 32px monospace";
       g.fillStyle = afford ? "#ffd76a" : "#8a4040";
@@ -135,7 +135,7 @@ export class ShopPanel {
       if (have) {
         g.font = "18px monospace";
         g.fillStyle = "rgba(191,233,255,0.7)";
-        g.fillText(`HAVE ${have}`, r.x + r.w - 16, r.y + 86);
+        g.fillText(`HAVE ${have}`, r.x + r.w - 16, r.y + 76);
       }
     }
 
@@ -212,6 +212,13 @@ function drawIcon(g: CanvasRenderingContext2D, kind: StructureKind | "grenades",
     g.fillRect(-26, 4, 52, 5);
     g.strokeRect(-14, -16, 18, 32);
     g.beginPath(); g.moveTo(-30, 0); g.lineTo(30, 0); g.stroke();
+  } else if (kind === "cryo") {
+    for (let i = 0; i < 3; i++) {
+      g.save(); g.rotate((i * Math.PI) / 3);
+      g.beginPath(); g.moveTo(0, -26); g.lineTo(0, 26); g.stroke();
+      g.beginPath(); g.moveTo(-6, -18); g.lineTo(0, -12); g.lineTo(6, -18); g.stroke();
+      g.restore();
+    }
   } else if (kind === "mine") {
     g.beginPath(); g.ellipse(0, 8, 24, 9, 0, 0, Math.PI * 2); g.stroke();
     g.beginPath(); g.arc(0, 2, 5, 0, Math.PI * 2); g.fill();
