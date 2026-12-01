@@ -48,14 +48,30 @@ export default function Minimap({ data }: { data: MinimapState | null }) {
       ctx.fillRect(c.cx - 0.5, c.cy - 0.5, 1, 1);
     }
 
-    // exit — a green bar, brighter once unlocked
-    const exitC = toCanvas(data.exit.x, data.exit.z);
+    // exit — a green bar, brighter once unlocked. It only exists on the
+    // ground floor, so anywhere else the stairs are what you want instead.
+    if (data.exit.onThisFloor) {
+      const exitC = toCanvas(data.exit.x, data.exit.z);
+      ctx.save();
+      ctx.translate(exitC.cx, exitC.cy);
+      ctx.fillStyle = data.exit.open ? "rgba(80, 255, 150, 0.95)" : "rgba(60, 200, 120, 0.55)";
+      ctx.shadowColor = data.exit.open ? "rgba(80,255,150,0.8)" : "transparent";
+      ctx.shadowBlur = data.exit.open ? 8 : 0;
+      ctx.fillRect(-6, -2, 12, 4);
+      ctx.restore();
+    }
+
+    // the stairwell — the one way off this storey
+    const stairC = toCanvas(data.stair.x, data.stair.z);
     ctx.save();
-    ctx.translate(exitC.cx, exitC.cy);
-    ctx.fillStyle = data.exit.open ? "rgba(80, 255, 150, 0.95)" : "rgba(60, 200, 120, 0.55)";
-    ctx.shadowColor = data.exit.open ? "rgba(80,255,150,0.8)" : "transparent";
-    ctx.shadowBlur = data.exit.open ? 8 : 0;
-    ctx.fillRect(-6, -2, 12, 4);
+    ctx.strokeStyle = "rgba(150, 200, 255, 0.75)";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    for (let i = 0; i < 3; i++) {
+      ctx.moveTo(stairC.cx - 4, stairC.cy + 3 - i * 3);
+      ctx.lineTo(stairC.cx + 4 - i * 2.5, stairC.cy + 3 - i * 3);
+    }
+    ctx.stroke();
     ctx.restore();
 
     // pages — amber dots, dimmed once collected

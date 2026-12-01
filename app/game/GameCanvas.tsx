@@ -2,13 +2,17 @@
 
 import { useEffect, useRef } from "react";
 import { Engine, EngineCallbacks } from "./engine/Engine";
+import type { NetSession } from "./net/Net";
 
 interface Props {
   callbacksRef: React.RefObject<EngineCallbacks>;
   onReady: (engine: Engine) => void;
+  /** online: the host's maze seed (omitted solo — fresh random maze) */
+  seed?: number;
+  net?: NetSession | null;
 }
 
-export default function GameCanvas({ callbacksRef, onReady }: Props) {
+export default function GameCanvas({ callbacksRef, onReady, seed, net }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -27,7 +31,7 @@ export default function GameCanvas({ callbacksRef, onReady }: Props) {
         onPageText: (l) => callbacksRef.current?.onPageText(l),
         onStats: (s) => callbacksRef.current?.onStats(s),
         onToast: (m) => callbacksRef.current?.onToast(m),
-      });
+      }, { seed, net });
       if (process.env.NODE_ENV !== "production") {
         (window as unknown as Record<string, unknown>).__backrooms = engine;
       }

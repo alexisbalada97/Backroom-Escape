@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { Building } from "./building";
 import { Level } from "./level";
 import { makeEntityMaps } from "./textures";
 import { mulberry32, Rand, randRange } from "./rng";
@@ -13,7 +14,14 @@ export interface EntityContext {
   playerSprinting: boolean;
   playerSneaking: boolean;
   flashlightOn: boolean;
+  /** Storey the player is standing on. */
+  playerFloor: number;
   time: number;
+  /**
+   * Online: is ANY player watching it? (the host computes this across all
+   * survivors). Omitted in solo — derived from this one player instead.
+   */
+  observed?: boolean;
 }
 
 const ROAM_SPEED = 1.3;
@@ -38,6 +46,19 @@ export class Entity {
   onScreech: (() => void) | null = null;
   onKill: (() => void) | null = null;
   onStep: (() => void) | null = null;
+
+  /** Storey it is currently on. */
+  floor = 0;
+  /**
+   * Set while it is walking the stairwell between two storeys. Nothing else
+   * moves it during a transit — the shaft is too tight for grid pathing and
+   * the route through it is fixed anyway.
+   */
+  private transit: {
+    to: number;
+    route: { x: number; z: number }[];
+    at: number;
+  } | null = null;
 
   private rng: Rand;
   private heading = 0;
@@ -72,7 +93,12 @@ export class Entity {
   private headGroup!: THREE.Group;
   private torso!: THREE.Mesh;
 
-  constructor(private level: Level, seed: number) {
+  /** The storey grid this thing is currently reasoning about. */
+  private get level(): Level {
+    return this.building.floors[this.floor];
+  }
+
+  constructor(private building: Building, seed: number) {
     this.rng = mulberry32(seed ^ 0xbeef);
     this.buildBody(seed);
     this.root.visible = false;
@@ -241,10 +267,16 @@ export class Entity {
   }
 
   private teleportToCell(cx: number, cz: number) {
-    this.pos.set(this.level.worldX(cx), 0, this.level.worldZ(cz));
+    this.pos.set(this.level.worldX(cx), this.floorY, this.level.worldZ(cz));
     this.path = [];
     this.waypoint = null;
+    this.transit = null;
     this.root.visible = true;
+  }
+
+  /** Slab height of the storey it is on. */
+  private get floorY(): number {
+    return this.building.floors[this.floor].baseY;
   }
 
   private setState(s: EntityState) {
@@ -259,8 +291,13 @@ export class Entity {
     if (s === "search") this.searchTimer = 7;
   }
 
-  /** Straight-line visibility between entity and player (grid based). */
-  private hasLOS(target: THREE.Vector3): boolean {
+  /**
+   * Straight-line visibility between entity and player (grid based). A slab
+   * is opaque: nothing on another storey can see you, which is what makes
+   * changing floors worth doing.
+   */
+  hasLOS(target: THREE.Vector3, playerFloor: number): boolean {
+    if (playerFloor !== this.floor || this.transit !== null) return false;
     const a = this.level.cellOf(this.pos.x, this.pos.z);
     const b = this.level.cellOf(target.x, target.z);
     return this.level.lineOfSight(a.x, a.z, b.x, b.z);
@@ -271,15 +308,10 @@ export class Entity {
 
     const toPlayer = this.vToPlayer.subVectors(ctx.playerPos, this.pos);
     const dist = toPlayer.length();
-    const los = this.hasLOS(ctx.playerPos);
+    const los = this.hasLOS(ctx.playerPos, ctx.playerFloor);
 
     // Is the player looking at me? (LOS + within view cone + lit)
-    // player->entity dot camDir, computed without allocating:
-    const facingDot = dist > 1e-6
-      ? -(ctx.camDir.x * toPlayer.x + ctx.camDir.y * toPlayer.y + ctx.camDir.z * toPlayer.z) / dist
-      : 1;
-    const observed =
-      los && dist < 24 && facingDot > 0.82 && (ctx.flashlightOn || dist < 7);
+    const observed = ctx.observed ?? this.watchedBy(ctx.playerPos, ctx.camDir, ctx.flashlightOn, ctx.playerFloor, los);
 
     if (los) {
       this.lastKnownPlayer.copy(ctx.playerPos);
@@ -296,10 +328,13 @@ export class Entity {
         const noticeRange = ctx.playerSneaking ? 11 : 22;
         if (dist < noticeRange && (los || ctx.playerSprinting)) this.setState("stalk");
         // Horror director: if the player has been "safe" too long, close in.
-        this.farFromPlayerTime = dist > 50 ? this.farFromPlayerTime + dt : 0;
+        // A storey apart counts as safe however near you are in plan — the
+        // slab between you is why you went up there.
+        const away = ctx.playerFloor !== this.floor || dist > 50;
+        this.farFromPlayerTime = away ? this.farFromPlayerTime + dt : 0;
         if (this.farFromPlayerTime > 30 && !los) {
           this.farFromPlayerTime = 0;
-          this.relocateNear(ctx.playerPos, 6, 9);
+          this.relocateNear(ctx.playerPos, ctx.playerFloor, 6, 9);
         }
         break;
       }
@@ -352,6 +387,25 @@ export class Entity {
             ? SEARCH_SPEED
             : ROAM_SPEED;
 
+    // ---------- the stairs ----------
+    // Walking the shaft overrides everything: the route through it is fixed,
+    // it is too tight for grid pathing, and interrupting halfway would strand
+    // it on a flight.
+    if (this.transit !== null) {
+      this.walkTransit(dt, speed);
+      this.animate(dt, ctx, speed, dist);
+      return;
+    }
+    if (!this.frozen && this.wantsAnotherFloor(ctx)) {
+      const door = this.level.stairDoorCell;
+      const here = this.level.cellOf(this.pos.x, this.pos.z);
+      if (Math.abs(here.x - door.x) <= 1 && Math.abs(here.z - door.z) <= 1) {
+        this.beginTransit(ctx.playerFloor > this.floor);
+        this.animate(dt, ctx, speed, dist);
+        return;
+      }
+    }
+
     this.repathTimer -= dt;
     if (this.repathTimer <= 0 && !this.frozen) {
       this.repathTimer = this.state === "chase" ? 0.35 : 0.8;
@@ -390,10 +444,166 @@ export class Entity {
       }
     }
 
+    this.pos.y = this.floorY;
     this.animate(dt, ctx, speed, dist);
   }
 
-  private relocateNear(playerPos: THREE.Vector3, minCells: number, maxCells: number) {
+  /**
+   * Is a player at `pos`, looking along `camDir`, watching me?
+   * (LOS + inside the view cone + either torch-lit or close.)
+   */
+  watchedBy(
+    pos: THREE.Vector3,
+    camDir: THREE.Vector3,
+    flashlightOn: boolean,
+    floor: number,
+    los = this.hasLOS(pos, floor),
+  ): boolean {
+    if (!los) return false;
+    const tx = pos.x - this.pos.x, ty = pos.y - this.pos.y, tz = pos.z - this.pos.z;
+    const dist = Math.hypot(tx, ty, tz);
+    if (dist >= 24) return false;
+    // player->entity dot camDir, computed without allocating
+    const facingDot = dist > 1e-6
+      ? -(camDir.x * tx + camDir.y * ty + camDir.z * tz) / dist
+      : 1;
+    return facingDot > 0.82 && (flashlightOn || dist < 7);
+  }
+
+  /**
+   * Online only: it just took someone. Vanish and resume roaming somewhere
+   * else — otherwise it would chain-kill a huddled group in one second.
+   */
+  afterKill() {
+    const c = this.level.randomOpenCell(this.rng, 8);
+    this.teleportToCell(c.x, c.z);
+    this.frozen = false;
+    this.observedTime = 0;
+    this.setState("roam");
+  }
+
+  /* --------------------------- online puppet --------------------------- */
+  // Guests don't simulate the Wanderer — they replay the host's copy.
+
+  private netTarget = { x: 0, y: 0, z: 0, h: 0 };
+  private netSpeed = 0;
+
+  netSnapshot(): { st: string; x: number; y: number; z: number; h: number; fl: number; fr: 0 | 1 } {
+    return {
+      st: this.state,
+      x: Math.round(this.pos.x * 100) / 100,
+      y: Math.round(this.pos.y * 100) / 100,
+      fl: this.floor,
+      z: Math.round(this.pos.z * 100) / 100,
+      h: Math.round(this.heading * 1000) / 1000,
+      fr: this.frozen ? 1 : 0,
+    };
+  }
+
+  netApply(st: string, x: number, y: number, z: number, h: number, floor: number, frozen: boolean) {
+    const s = st as EntityState;
+    this.floor = floor;
+    if (s !== this.state) {
+      const prev = this.state;
+      this.state = s;
+      if (prev === "dormant") {
+        this.pos.set(x, y, z);
+        this.heading = h;
+        this.root.visible = true;
+      }
+      if (s === "chase" && prev !== "chase") this.onScreech?.();
+    }
+    this.frozen = frozen;
+    this.netTarget.x = x;
+    this.netTarget.y = y;
+    this.netTarget.z = z;
+    this.netTarget.h = h;
+  }
+
+  puppet(dt: number, ctx: EntityContext) {
+    if (this.state === "dormant") return;
+    const ox = this.pos.x, oz = this.pos.z;
+    const t = this.netTarget;
+    if (Math.hypot(t.x - ox, t.y - this.pos.y, t.z - oz) > 4) {
+      this.pos.set(t.x, t.y, t.z); // relocation / teleport — snap
+    } else {
+      const k = Math.min(1, dt * 10);
+      this.pos.x += (t.x - ox) * k;
+      this.pos.y += (t.y - this.pos.y) * k;
+      this.pos.z += (t.z - oz) * k;
+    }
+    let d = t.h - this.heading;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    this.heading += d * Math.min(1, dt * 10);
+    const moved = Math.hypot(this.pos.x - ox, this.pos.z - oz) / Math.max(dt, 1e-4);
+    this.netSpeed += (Math.min(6, moved) - this.netSpeed) * Math.min(1, dt * 8);
+    const dist = this.pos.distanceTo(ctx.playerPos);
+    this.animate(dt, ctx, this.frozen ? 0 : this.netSpeed, dist);
+  }
+
+  /** Is the player on a storey this thing is not on, and worth chasing to? */
+  private wantsAnotherFloor(ctx: EntityContext): boolean {
+    if (ctx.playerFloor === this.floor) return false;
+    return this.state === "chase" || this.state === "stalk" || this.state === "search";
+  }
+
+  /** Step onto the stairs, heading for the next storey toward the player. */
+  private beginTransit(up: boolean) {
+    const to = this.floor + (up ? 1 : -1);
+    if (to < 0 || to >= this.building.floorCount) return;
+    this.transit = { to, route: this.building.stair.transitPath(up), at: 0 };
+    this.path = [];
+    this.waypoint = null;
+  }
+
+  /**
+   * Follow the fixed route through the shaft. Height comes from the treads,
+   * so it climbs at the same rate you do — and you can hear it doing it.
+   */
+  private walkTransit(dt: number, speed: number) {
+    const t = this.transit;
+    if (t === null) return;
+    const wp = t.route[t.at];
+    const dx = wp.x - this.pos.x;
+    const dz = wp.z - this.pos.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 0.45) {
+      t.at++;
+      if (t.at >= t.route.length) {
+        this.floor = t.to;
+        this.pos.y = this.floorY;
+        this.transit = null;
+        this.repathTimer = 0;
+      }
+      return;
+    }
+    const step = Math.min(d, speed * dt);
+    this.pos.x += (dx / d) * step;
+    this.pos.z += (dz / d) * step;
+    this.heading += (() => {
+      let diff = Math.atan2(dx, dz) - this.heading;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      return diff * Math.min(1, dt * 6);
+    })();
+    this.pos.y = this.building.stair.surfaceY(this.pos.x, this.pos.z, this.pos.y);
+  }
+
+  /**
+   * The director's reset: put it back within earshot when the player has
+   * been left alone too long. It moves between storeys here too — otherwise
+   * a player who went upstairs and lost it would simply never be hunted
+   * again, and the building would stop being frightening one floor at a time.
+   */
+  private relocateNear(
+    playerPos: THREE.Vector3,
+    playerFloor: number,
+    minCells: number,
+    maxCells: number,
+  ) {
+    this.floor = playerFloor;
+    this.transit = null;
     const pc = this.level.cellOf(playerPos.x, playerPos.z);
     for (let i = 0; i < 60; i++) {
       const ang = this.rng() * Math.PI * 2;
@@ -410,6 +620,14 @@ export class Entity {
   private computePath(ctx: EntityContext) {
     const from = this.level.cellOf(this.pos.x, this.pos.z);
     let target: { x: number; z: number };
+
+    // Player on another storey: there is exactly one way between floors, so
+    // head for the stairwell door and let the transit take over there.
+    if (this.wantsAnotherFloor(ctx)) {
+      const path = this.aStar(from, this.level.stairDoorCell);
+      if (path) this.path = path;
+      return;
+    }
 
     if (this.state === "chase" || this.state === "stalk") {
       target = this.level.cellOf(ctx.playerPos.x, ctx.playerPos.z);

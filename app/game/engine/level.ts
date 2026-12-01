@@ -26,12 +26,24 @@ export const WALL_H = 2.7; // ceiling height
 export const WALL_HALF = 0.12; // partition walls are 24cm thick
 const PILLAR_HALF = 0.55;
 
+/** 4-neighbourhood, shared by every grid walk in here. */
+const DIRS: [number, number][] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+
 export const OPEN = 0;
 export const SOLID = 1; // out-of-bounds
 export const PILLAR = 2;
 
 export interface Fixture {
+  /**
+   * Unique across the whole building — the engine keys its per-fixture state
+   * off this. Assigned by Building after every storey has generated; within
+   * one Level it starts at 0 and is rebased.
+   */
   index: number;
+  /** Instance slot in this storey's panel mesh. */
+  localIndex: number;
+  /** The storey this batten hangs on, for writing its colour back. */
+  owner: Level;
   pos: THREE.Vector3;
   state: "on" | "flicker" | "off";
   /** 0..1 — how strongly the entity's presence is suppressing this light */
@@ -49,7 +61,7 @@ export interface PageSpot {
   normal: THREE.Vector3;
 }
 
-interface ExitInfo {
+export interface ExitInfo {
   cell: { x: number; z: number };
   doorPos: THREE.Vector3;
   facing: THREE.Vector3;
@@ -59,7 +71,7 @@ interface ExitInfo {
 }
 
 /* Minimal indexed quad-mesh builder. */
-class GeoBuilder {
+export class GeoBuilder {
   pos: number[] = [];
   nor: number[] = [];
   uv: number[] = [];
@@ -180,13 +192,127 @@ class GeoBuilder {
   }
 }
 
+/** Side of a culling tile, in meters. Fog eats the corridor by ~26m, so a
+ *  tile this size keeps 4-8 of them alive in a typical view. */
+const CHUNK = CELL * 5;
+
+/**
+ * A GeoBuilder that sorts what it is handed into a coarse world grid and
+ * emits one mesh per occupied tile.
+ *
+ * A single merged mesh spanning the whole maze can never be frustum culled —
+ * its bounding sphere always intersects the view — so the building's entire
+ * set of walls and all ~1,200 door architraves were being submitted on every
+ * frame, whatever the player was looking at. Chunked, only the handful of
+ * tiles actually in front of the camera survive the cull.
+ *
+ * Routing happens in `quad`, so everything built on top of it (`box`,
+ * `boardBox`) is chunked for free.
+ */
+class ChunkedGeo extends GeoBuilder {
+  private chunks = new Map<string, GeoBuilder>();
+
+  override quad(
+    a: number[], b: number[], c: number[], d: number[],
+    n: number[],
+    uvs: [number, number][],
+  ) {
+    const cx = (a[0] + b[0] + c[0] + d[0]) * 0.25;
+    const cz = (a[2] + b[2] + c[2] + d[2]) * 0.25;
+    const key = `${Math.floor(cx / CHUNK)},${Math.floor(cz / CHUNK)}`;
+    let g = this.chunks.get(key);
+    if (g === undefined) {
+      g = new GeoBuilder();
+      this.chunks.set(key, g);
+    }
+    g.quad(a, b, c, d, n, uvs);
+  }
+
+  get isEmpty() {
+    return this.chunks.size === 0;
+  }
+
+  /** One mesh per occupied tile, all sharing `material`. */
+  meshes(material: THREE.Material, decorate?: (m: THREE.Mesh) => void): THREE.Mesh[] {
+    const out: THREE.Mesh[] = [];
+    for (const g of this.chunks.values()) {
+      if (g.idx.length === 0) continue;
+      const mesh = new THREE.Mesh(g.build(), material);
+      decorate?.(mesh);
+      out.push(mesh);
+    }
+    return out;
+  }
+}
+
+/**
+ * The same trick for instanced meshes. An InstancedMesh is culled as one
+ * object, so a single batch holding every door knob in the building is drawn
+ * in full no matter where the player stands — which, at ~1,200 turned knobs,
+ * was three quarters of the level's triangles submitted every frame. Bucket
+ * the instances by tile and each batch gets a bounding sphere small enough
+ * for the frustum to reject.
+ */
+class ChunkedInstances {
+  private chunks = new Map<string, THREE.Matrix4[]>();
+
+  add(x: number, z: number, matrix: THREE.Matrix4) {
+    const key = `${Math.floor(x / CHUNK)},${Math.floor(z / CHUNK)}`;
+    let list = this.chunks.get(key);
+    if (list === undefined) {
+      list = [];
+      this.chunks.set(key, list);
+    }
+    list.push(matrix.clone());
+  }
+
+  meshes(
+    geometry: THREE.BufferGeometry,
+    material: THREE.Material,
+    decorate?: (m: THREE.InstancedMesh) => void,
+  ): THREE.InstancedMesh[] {
+    const out: THREE.InstancedMesh[] = [];
+    for (const list of this.chunks.values()) {
+      if (list.length === 0) continue;
+      const mesh = new THREE.InstancedMesh(geometry, material, list.length);
+      for (let i = 0; i < list.length; i++) mesh.setMatrixAt(i, list[i]);
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      decorate?.(mesh);
+      out.push(mesh);
+    }
+    return out;
+  }
+}
+
 /**
  * Authentic Level 0: one huge open floor "randomly segmented" by thin
  * partition walls (recursive division with door gaps), so EVERY room is
  * enterable. Pillar halls, dark zones and a sealed border complete it.
  */
+export interface LevelOptions {
+  /** Cells per side. One storey of the building, not the whole game. */
+  size?: number;
+  /** Which storey this is — 0 is the ground floor. */
+  floor?: number;
+  /** Footprint the stairwell claims; the maze builds around it. */
+  stair?: { cellX: number; cellZ: number; cells: number } | null;
+  /** Only the ground floor carries the way out. */
+  withExit?: boolean;
+  /** Pages to scatter on this storey. */
+  pageCount?: number;
+  /** Vertical offset of this storey's geometry. */
+  baseY?: number;
+}
+
 export class Level {
-  readonly size = 48;
+  readonly size: number;
+  readonly floor: number;
+  readonly baseY: number;
+  /** The cells the stairwell sits on — kept clear of maze and of contents. */
+  readonly stairCells: { cellX: number; cellZ: number; cells: number } | null;
+  /** Corridor cell just outside the stairwell door, on this storey. */
+  stairDoorCell = { x: 0, z: 0 };
   grid: Uint8Array; // OPEN / PILLAR per cell
   /** wallV[x*size+z]: wall on the WEST edge of cell (x,z); x in 0..size */
   wallV: Uint8Array;
@@ -217,10 +343,13 @@ export class Level {
   spawn = new THREE.Vector3();
   spawnCell = { x: 0, z: 0 };
   entitySpawnCell = { x: 0, z: 0 };
-  exit!: ExitInfo;
+  /** Only present on the storey that carries the way out. */
+  exit?: ExitInfo;
   group = new THREE.Group();
 
   private rng: Rand;
+  private readonly withExit: boolean;
+  private readonly pageCount: number;
   private panelMesh!: THREE.InstancedMesh;
   private distFromSpawn!: Int32Array;
   /** cells already carrying a page or a scrawl — apartment doors keep clear */
@@ -228,12 +357,26 @@ export class Level {
   /** sampled wall faces left over after the doors — fittings hang on these */
   private freeFaces: { x: number; z: number; nx: number; nz: number }[] = [];
 
-  constructor(public seed: number) {
+  constructor(public seed: number, opts: LevelOptions = {}) {
+    this.size = opts.size ?? 24;
+    this.floor = opts.floor ?? 0;
+    this.baseY = opts.baseY ?? 0;
+    this.stairCells = opts.stair ?? null;
+    this.withExit = opts.withExit ?? true;
+    this.pageCount = opts.pageCount ?? 8;
     this.rng = mulberry32(seed);
     this.grid = new Uint8Array(this.size * this.size).fill(OPEN);
     this.wallV = new Uint8Array((this.size + 1) * this.size);
     this.wallH = new Uint8Array(this.size * (this.size + 1));
     this.generate();
+    this.group.position.y = this.baseY;
+  }
+
+  /** True for cells the stairwell shaft occupies — solid to maze and agents. */
+  isStairCell(x: number, z: number): boolean {
+    const s = this.stairCells;
+    if (s === null) return false;
+    return x >= s.cellX && x < s.cellX + s.cells && z >= s.cellZ && z < s.cellZ + s.cells;
   }
 
   /* ------------------------- grid helpers ------------------------- */
@@ -323,6 +466,147 @@ export class Level {
     return true;
   }
 
+  /**
+   * Stamp the stairwell footprint into the grid: solid cells, a sealed
+   * perimeter, and one doorway south. Called mid-generation, before the extra
+   * openings pass, so the doorway can still be guaranteed afterwards.
+   */
+  private reserveStairwell() {
+    const s = this.stairCells;
+    if (s === null) return;
+    const S = this.size;
+    const { cellX, cellZ, cells } = s;
+
+    for (let z = cellZ; z < cellZ + cells; z++) {
+      for (let x = cellX; x < cellX + cells; x++) {
+        if (x < 0 || z < 0 || x >= S || z >= S) continue;
+        this.grid[z * S + x] = SOLID;
+      }
+    }
+    // No partition walls are stamped around the footprint on purpose. The
+    // shaft's own walls run the full height of the building in one piece,
+    // and a storey's partitions only reach its ceiling — doubling them would
+    // leave a band of corridor wall floating inside the shaft at every
+    // level, with a gap above it. Stairwell owns the enclosure and the
+    // collision; the maze just knows these cells are not walkable.
+    // Every segment the footprint touches, the two INTERIOR boundaries
+    // included — recursive division happily runs a partition straight through
+    // the middle of the shaft, and one left behind walls the flight off.
+    for (let z = cellZ; z < cellZ + cells; z++) {
+      if (z < 0 || z >= S) continue;
+      for (let x = cellX; x <= cellX + cells; x++) {
+        if (x < 0 || x > S) continue;
+        this.wallV[this.vIdx(x, z)] = 0;
+      }
+    }
+    for (let x = cellX; x < cellX + cells; x++) {
+      if (x < 0 || x >= S) continue;
+      for (let z = cellZ; z <= cellZ + cells; z++) {
+        if (z < 0 || z > S) continue;
+        this.wallH[this.hIdx(x, z)] = 0;
+      }
+    }
+
+    // The doorway: the shaft's west cell, on its south edge. Stairwell puts
+    // its door over that same cell centre, so the two line up.
+    const doorX = cellX;
+    this.stairDoorCell = { x: doorX, z: cellZ - 1 };
+    // Whatever the division did, the cell outside the door has to be walkable
+    // and has to connect onward, or the storey is cut off from the building.
+    if (this.stairDoorCell.z >= 0) {
+      this.grid[this.stairDoorCell.z * S + doorX] = OPEN;
+      if (doorX > 0) this.wallV[this.vIdx(doorX, this.stairDoorCell.z)] = 0;
+      if (doorX + 1 <= S) this.wallV[this.vIdx(doorX + 1, this.stairDoorCell.z)] = 0;
+      if (this.stairDoorCell.z > 0) this.wallH[this.hIdx(doorX, this.stairDoorCell.z)] = 0;
+    }
+  }
+
+  /** Clear the partition between cell (x,z) and its neighbour in (dx,dz). */
+  private clearWallBetween(x: number, z: number, dx: number, dz: number) {
+    if (dx === 1) this.wallV[this.vIdx(x + 1, z)] = 0;
+    else if (dx === -1) this.wallV[this.vIdx(x, z)] = 0;
+    else if (dz === 1) this.wallH[this.hIdx(x, z + 1)] = 0;
+    else if (dz === -1) this.wallH[this.hIdx(x, z)] = 0;
+  }
+
+  /** Walkable cells reachable from a starting cell, wall-aware. */
+  private floodFrom(origin: { x: number; z: number }): Uint8Array {
+    const S = this.size;
+    const seen = new Uint8Array(S * S);
+    if (this.cell(origin.x, origin.z) !== OPEN) return seen;
+    const queue = [origin];
+    seen[origin.z * S + origin.x] = 1;
+    let qi = 0;
+    while (qi < queue.length) {
+      const c = queue[qi++];
+      for (const [dx, dz] of DIRS) {
+        if (!this.canMove(c.x, c.z, dx, dz)) continue;
+        const nx = c.x + dx, nz = c.z + dz;
+        if (seen[nz * S + nx] === 1) continue;
+        seen[nz * S + nx] = 1;
+        queue.push({ x: nx, z: nz });
+      }
+    }
+    return seen;
+  }
+
+  /**
+   * Guarantee every open cell can be walked to from `origin`, punching the
+   * thinnest wall that joins each stranded pocket back on.
+   *
+   * This matters far more than it did on a single floor. Stamping the shaft
+   * in as solid can sever the one corridor that linked half a storey, and
+   * unlike a spawn — which is simply chosen somewhere reachable — the
+   * stairwell door is fixed. Strand it and the storey above becomes a room
+   * with two pages in it that no one can ever reach.
+   */
+  private connectAllTo(origin: { x: number; z: number }) {
+    const S = this.size;
+    for (let pass = 0; pass < 24; pass++) {
+      const seen = this.floodFrom(origin);
+      let punched = 0;
+      for (let z = 0; z < S; z++) {
+        for (let x = 0; x < S; x++) {
+          if (seen[z * S + x] === 1 || this.cell(x, z) !== OPEN) continue;
+          for (const [dx, dz] of DIRS) {
+            const nx = x + dx, nz = z + dz;
+            if (nx < 0 || nz < 0 || nx >= S || nz >= S) continue;
+            if (seen[nz * S + nx] !== 1 || this.cell(nx, nz) !== OPEN) continue;
+            this.clearWallBetween(x, z, dx, dz);
+            punched++;
+            break;
+          }
+        }
+      }
+
+      // Some pockets have no wall to punch because what seals them is a ring
+      // of pillars. Take one out — a pillar hall with a gap in it still reads
+      // as a pillar hall, and a sealed pocket does not read as anything.
+      if (punched === 0) {
+        for (let z = 0; z < S && punched === 0; z++) {
+          for (let x = 0; x < S && punched === 0; x++) {
+            if (this.cell(x, z) !== PILLAR) continue;
+            let touchesSeen = false;
+            let touchesStranded = false;
+            for (const [dx, dz] of DIRS) {
+              const nx = x + dx, nz = z + dz;
+              if (nx < 0 || nz < 0 || nx >= S || nz >= S) continue;
+              if (this.cell(nx, nz) !== OPEN) continue;
+              if (seen[nz * S + nx] === 1) touchesSeen = true;
+              else touchesStranded = true;
+            }
+            if (!touchesSeen || !touchesStranded) continue;
+            this.grid[z * S + x] = OPEN;
+            for (const [dx, dz] of DIRS) this.clearWallBetween(x, z, dx, dz);
+            punched++;
+          }
+        }
+      }
+
+      if (punched === 0) return;
+    }
+  }
+
   /* --------------------------- generation --------------------------- */
 
   private generate() {
@@ -375,6 +659,13 @@ export class Level {
     };
     divide(0, 0, S - 1, S - 1, 0);
 
+    // 2.5) Carve the stairwell out of the maze. The shaft is the same
+    // footprint on every storey — that is what makes it a shaft — so it is
+    // stamped over whatever recursive division produced: cells sealed solid,
+    // a wall run around the perimeter, and a single doorway punched on the
+    // south side. Its own walls and treads are built by Stairwell.
+    this.reserveStairwell();
+
     // 3) Extra openings so rooms loop into each other (no dead-end farms).
     for (let x = 1; x < S; x++) {
       for (let z = 0; z < S; z++) {
@@ -394,6 +685,10 @@ export class Level {
       for (let z = cz - 3; z <= cz + 3; z++) {
         for (let x = cx - 3; x <= cx + 3; x++) {
           if (x % 2 !== 0 || z % 2 !== 0 || rng() > 0.7) continue;
+          if (this.isStairCell(x, z)) continue; // the shaft is not a hall
+          // Nor may one stand in the stairwell doorway and seal the storey.
+          if (this.stairCells !== null &&
+              x === this.stairDoorCell.x && z === this.stairDoorCell.z) continue;
           // pillars only in open space, never inside a doorway or wall line
           const clear =
             !this.hasWallV(x, z) && !this.hasWallV(x + 1, z) &&
@@ -403,14 +698,25 @@ export class Level {
       }
     }
 
-    // 5) Spawn near the center on an open cell.
+    // 4.5) The shaft, and the pillars just placed, can both sever a storey.
+    // Repair now — before anything is positioned by walking distance.
+    if (this.stairCells !== null) this.connectAllTo(this.stairDoorCell);
+
+    // 5) Where the storey is entered from. On the ground floor that is a
+    // spawn near the middle; on every floor above it you arrive through the
+    // stairwell door, and everything downstream — page distance bands, the
+    // starter page, the dark zones — should be measured from there instead.
     const c = Math.floor(S / 2);
-    outer: for (let radius = 0; radius < S; radius++) {
-      for (let z = c - radius; z <= c + radius; z++) {
-        for (let x = c - radius; x <= c + radius; x++) {
-          if (this.cell(x, z) === OPEN) {
-            this.spawnCell = { x, z };
-            break outer;
+    if (this.floor > 0 && this.stairCells !== null) {
+      this.spawnCell = { ...this.stairDoorCell };
+    } else {
+      outer: for (let radius = 0; radius < S; radius++) {
+        for (let z = c - radius; z <= c + radius; z++) {
+          for (let x = c - radius; x <= c + radius; x++) {
+            if (this.cell(x, z) === OPEN) {
+              this.spawnCell = { x, z };
+              break outer;
+            }
           }
         }
       }
@@ -454,8 +760,10 @@ export class Level {
       }
     }
 
-    // 8) Eight pages across distance bands, pinned to partition walls.
-    const bands = 8;
+    // 8) Pages across distance bands, pinned to partition walls. With the
+    // building split into storeys this is a couple per floor rather than the
+    // whole set, so every storey is worth walking.
+    const bands = this.pageCount;
     const chosen: { x: number; z: number }[] = [];
     const placePage = (cand: { x: number; z: number }): boolean => {
       const wall = this.adjacentWall(cand.x, cand.z);
@@ -612,14 +920,19 @@ export class Level {
           : rng() < 0.045
             ? "flicker"
             : "on";
+        const fIdx = fi++;
         this.fixtures.push({
-          index: fi++,
+          index: fIdx,
+          localIndex: fIdx,
+          owner: this,
           pos: new THREE.Vector3(this.worldX(x), WALL_H - 0.02, this.worldZ(z)),
           state,
           aura: 0,
           phase: rng() * 100,
           yaw: northSouth && !eastWest ? Math.PI / 2 : 0,
-          base: [1.95, 1.72, 1.24],
+          // HDR, but only just over the bloom threshold — at 1.95 every
+          // batten in the corridor flared into a white smear.
+          base: [1.34, 1.18, 0.86],
         });
       }
     }
@@ -635,8 +948,8 @@ export class Level {
     // 10.3) Hue anomalies: two or three deep pockets where the fluorescents
     // burn the wrong color — a sick red, a pale hospital green. The rest of
     // Level 0 stays canonically mono-yellow.
-    const RED: [number, number, number] = [1.95, 0.4, 0.3];
-    const GREEN: [number, number, number] = [1.0, 1.8, 0.75];
+    const RED: [number, number, number] = [1.4, 0.29, 0.22];
+    const GREEN: [number, number, number] = [0.72, 1.3, 0.54];
     const deepFixtures = this.fixtures.filter(
       (f) => f.pos.distanceToSquared(this.spawn) > 625, // >25m out
     );
@@ -669,7 +982,8 @@ export class Level {
       if (bf) bf.state = "flicker";
     }
 
-    this.computeExit(exitCell);
+    // Only the ground floor has a way out of the building.
+    if (this.withExit) this.computeExit(exitCell);
     this.placeApartmentDoors();
   }
 
@@ -683,7 +997,7 @@ export class Level {
     const S = this.size;
     const rng = this.rng;
     const inset = CELL / 2 - WALL_HALF; // distance from cell center to wall face
-    const ex = this.exit.cell;
+    const ex = this.exit?.cell ?? { x: -99, z: -99 };
 
     for (let z = 0; z < S; z++) {
       for (let x = 0; x < S; x++) {
@@ -806,6 +1120,15 @@ export class Level {
   /* ----------------------------- meshes ----------------------------- */
 
   build(scene: THREE.Scene) {
+    this.buildDetached();
+    scene.add(this.group);
+  }
+
+  /**
+   * Build this storey's geometry into `group` without attaching it to a
+   * scene. The Building decides which storeys are actually resident.
+   */
+  buildDetached() {
     const seed = this.seed;
     const wall = makeWallMaps(seed);
     const floor = makeFloorMaps(seed);
@@ -837,23 +1160,36 @@ export class Level {
     const min = this.worldX(0) - CELL / 2;
     const max = this.worldX(S - 1) + CELL / 2;
 
-    // One giant floor + ceiling slab (the whole level is a single space).
-    const floors = new GeoBuilder();
-    floors.quad(
-      [min, 0, min], [min, 0, max], [max, 0, max], [max, 0, min],
-      [0, 1, 0],
-      [[min / 2, min / 2], [min / 2, max / 2], [max / 2, max / 2], [max / 2, min / 2]],
-    );
-    const ceils = new GeoBuilder();
-    ceils.quad(
-      [min, WALL_H, min], [max, WALL_H, min], [max, WALL_H, max], [min, WALL_H, max],
-      [0, -1, 0],
-      // 4.6m repeat — deliberately off the 4m cell grid so the tiling never
-      // lines up with the corridors you sight down.
-      [[min / 4.6, min / 4.6], [max / 4.6, min / 4.6], [max / 4.6, max / 4.6], [min / 4.6, max / 4.6]],
-    );
+    // Floor and ceiling, a cell at a time. They used to be one giant quad
+    // each, which was cheaper — but a storey now has a hole in it where the
+    // stairwell passes through, and a slab you cannot punch would cut the
+    // shaft in half at every level. Going per-cell also lets both surfaces
+    // chunk with everything else instead of spanning the whole plate.
+    const floors = new ChunkedGeo();
+    const ceils = new ChunkedGeo();
+    void min;
+    void max;
+    for (let cz = 0; cz < S; cz++) {
+      for (let cx = 0; cx < S; cx++) {
+        if (this.isStairCell(cx, cz)) continue; // open to the shaft
+        const x0 = this.worldX(cx) - CELL / 2, x1 = x0 + CELL;
+        const z0 = this.worldZ(cz) - CELL / 2, z1 = z0 + CELL;
+        floors.quad(
+          [x0, 0, z0], [x0, 0, z1], [x1, 0, z1], [x1, 0, z0],
+          [0, 1, 0],
+          [[x0 / 2, z0 / 2], [x0 / 2, z1 / 2], [x1 / 2, z1 / 2], [x1 / 2, z0 / 2]],
+        );
+        // 4.6m repeat — deliberately off the cell grid so the tiling never
+        // lines up with the corridors you sight down.
+        ceils.quad(
+          [x0, WALL_H, z0], [x1, WALL_H, z0], [x1, WALL_H, z1], [x0, WALL_H, z1],
+          [0, -1, 0],
+          [[x0 / 4.6, z0 / 4.6], [x1 / 4.6, z0 / 4.6], [x1 / 4.6, z1 / 4.6], [x0 / 4.6, z1 / 4.6]],
+        );
+      }
+    }
 
-    const walls = new GeoBuilder();
+    const walls = new ChunkedGeo();
     const T = WALL_HALF;
 
     // Vertical (north-south running) partitions on cell west/east edges.
@@ -958,24 +1294,34 @@ export class Level {
       }
     }
 
-    const floorMesh = new THREE.Mesh(floors.build(), floorMat);
-    floorMesh.receiveShadow = true;
-    const ceilMesh = new THREE.Mesh(ceils.build(), ceilMat);
-    ceilMesh.receiveShadow = true;
-    const wallMesh = new THREE.Mesh(walls.build(), wallMat);
-    wallMesh.castShadow = true;
-    wallMesh.receiveShadow = true;
-    this.group.add(floorMesh, ceilMesh, wallMesh);
+    for (const m of floors.meshes(floorMat, (m) => { m.receiveShadow = true; })) {
+      this.group.add(m);
+    }
+    for (const m of ceils.meshes(ceilMat, (m) => { m.receiveShadow = true; })) {
+      this.group.add(m);
+    }
+    for (const m of walls.meshes(wallMat, (m) => {
+      m.castShadow = true;
+      m.receiveShadow = true;
+    })) {
+      this.group.add(m);
+    }
 
     this.buildFixtures();
-    const notices = new GeoBuilder();
+    const notices = new ChunkedGeo();
     this.buildApartmentDoors(notices);
     this.buildFittings(notices);
     this.buildWallArt();
     this.buildFalseExits();
-    this.buildExit();
+    if (this.withExit) this.buildExit();
 
-    scene.add(this.group);
+    // The building never moves. Splitting it into cullable tiles means the
+    // renderer now walks ~900 objects a frame instead of ~170, and rebuilding
+    // a world matrix for each of them is pure waste — bake them once.
+    this.group.updateMatrixWorld(true);
+    this.group.traverse((o) => {
+      o.matrixAutoUpdate = false;
+    });
   }
 
   /**
@@ -983,9 +1329,8 @@ export class Level {
    * merged architrave mesh, so the whole corridor costs two draw calls;
    * handles and letter plates ride along as instanced meshes.
    */
-  private buildApartmentDoors(notices: GeoBuilder) {
+  private buildApartmentDoors(notices: ChunkedGeo) {
     if (this.doorSpots.length === 0) return;
-    const n = this.doorSpots.length;
 
     const HW = 0.42; // door half width — 84cm leaf
     const DH = 2.03; // door height
@@ -993,19 +1338,16 @@ export class Level {
     const FT = 0.032; // architrave half thickness — how far it stands proud
     const EPS = 0.008; // leaf sits just off the plaster, deep in its reveal
 
-    const slabs = new GeoBuilder();
-    const frames = new GeoBuilder();
-    const vents = new GeoBuilder();
+    const slabs = new ChunkedGeo();
+    const frames = new ChunkedGeo();
+    const vents = new ChunkedGeo();
     const dummy = new THREE.Object3D();
 
-    const plaqueMesh = new THREE.InstancedMesh(
-      new THREE.PlaneGeometry(0.085, 0.108),
-      new THREE.MeshStandardMaterial({
-        map: makeDoorPlaqueTexture(this.seed),
-        roughness: 0.72,
-      }),
-      n,
-    );
+    const plaqueGeo = new THREE.PlaneGeometry(0.085, 0.108);
+    const plaqueMat = new THREE.MeshStandardMaterial({
+      map: makeDoorPlaqueTexture(this.seed),
+      roughness: 0.72,
+    });
 
     // Brushed steel furniture: the fixed centre knob of a security door and
     // the lock cylinder beside it. Turned profiles, not boxes — they are the
@@ -1024,14 +1366,17 @@ export class Level {
       new THREE.Vector2(0.017, 0.049),
       new THREE.Vector2(0.0, 0.051),
     ];
-    const knobMesh = new THREE.InstancedMesh(
-      new THREE.LatheGeometry(knobProfile, 12), steelMat, n,
-    );
-    const cylinderMesh = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.018, 0.018, 0.013, 12), steelMat, n,
-    );
+    // 8 radial segments, not 12: the knob is 7cm across and you only ever see
+    // it from arm's length. Multiplied by the ~1,200 of them in the building,
+    // the segments you can't see were the single largest triangle bill here.
+    const knobGeo = new THREE.LatheGeometry(knobProfile, 8);
+    const cylGeo = new THREE.CylinderGeometry(0.018, 0.018, 0.013, 8);
 
-    this.doorSpots.forEach((spot, i) => {
+    const knobs = new ChunkedInstances();
+    const cylinders = new ChunkedInstances();
+    const plaques = new ChunkedInstances();
+
+    this.doorSpots.forEach((spot) => {
       const { x: nx, z: nz } = spot.normal;
       // Screen-right along the wall when you stand facing the door.
       const tx = nz, tz = -nx;
@@ -1087,18 +1432,18 @@ export class Level {
       dummy.position.set(kp[0], 1.0, kp[2]);
       dummy.rotation.set(Math.PI / 2, yaw, 0, "YXZ");
       dummy.updateMatrix();
-      knobMesh.setMatrixAt(i, dummy.matrix);
+      knobs.add(spot.pos.x, spot.pos.z, dummy.matrix);
       const cp = at(-side * 0.27, 0, EPS + 0.007);
       dummy.position.set(cp[0], 1.0, cp[2]);
       dummy.updateMatrix();
-      cylinderMesh.setMatrixAt(i, dummy.matrix);
+      cylinders.add(spot.pos.x, spot.pos.z, dummy.matrix);
 
       // Letter plate, screwed to the plaster beside the frame.
       const pp = at(side * (HW + FB + 0.13), 0, 0.005);
       dummy.position.set(pp[0], 1.62, pp[2]);
       dummy.rotation.set(0, Math.atan2(nx, nz), 0, "YXZ");
       dummy.updateMatrix();
-      plaqueMesh.setMatrixAt(i, dummy.matrix);
+      plaques.add(spot.pos.x, spot.pos.z, dummy.matrix);
 
       // Some flats vent their hallway over the door.
       if (this.rng() < 0.32) {
@@ -1125,46 +1470,42 @@ export class Level {
       }
     });
 
-    plaqueMesh.instanceMatrix.needsUpdate = true;
-    knobMesh.instanceMatrix.needsUpdate = true;
-    cylinderMesh.instanceMatrix.needsUpdate = true;
-
-    const slabMesh = new THREE.Mesh(
-      slabs.build(),
-      new THREE.MeshStandardMaterial({
-        map: makeDoorAtlasTexture(this.seed),
-        roughness: 0.44, // sprayed lacquer — a soft sheen, no gloss
-        metalness: 0.04,
-      }),
-    );
-    slabMesh.receiveShadow = true;
-
+    const slabMat = new THREE.MeshStandardMaterial({
+      map: makeDoorAtlasTexture(this.seed),
+      roughness: 0.44, // sprayed lacquer — a soft sheen, no gloss
+      metalness: 0.04,
+    });
     const trim = makeTrimMaps(this.seed);
-    const frameMesh = new THREE.Mesh(
-      frames.build(),
-      new THREE.MeshStandardMaterial({
-        map: trim.map,
-        normalMap: trim.normalMap,
-        roughnessMap: trim.roughnessMap,
-        normalScale: new THREE.Vector2(0.9, 0.9), // the flutes live here
-      }),
-    );
-    frameMesh.castShadow = true;
-    frameMesh.receiveShadow = true;
+    const frameMat = new THREE.MeshStandardMaterial({
+      map: trim.map,
+      normalMap: trim.normalMap,
+      roughnessMap: trim.roughnessMap,
+      normalScale: new THREE.Vector2(0.9, 0.9), // the flutes live here
+    });
 
-    this.group.add(slabMesh, frameMesh, knobMesh, cylinderMesh, plaqueMesh);
+    for (const m of slabs.meshes(slabMat, (m) => { m.receiveShadow = true; })) {
+      this.group.add(m);
+    }
+    // The architraves are the heaviest geometry in the building by a wide
+    // margin — chunking them is what keeps them off the GPU when they're
+    // behind you.
+    for (const m of frames.meshes(frameMat, (m) => {
+      m.castShadow = true;
+      m.receiveShadow = true;
+    })) {
+      this.group.add(m);
+    }
+    for (const m of knobs.meshes(knobGeo, steelMat)) this.group.add(m);
+    for (const m of cylinders.meshes(cylGeo, steelMat)) this.group.add(m);
+    for (const m of plaques.meshes(plaqueGeo, plaqueMat)) this.group.add(m);
 
-    if (vents.idx.length > 0) {
-      this.group.add(
-        new THREE.Mesh(
-          vents.build(),
-          new THREE.MeshStandardMaterial({
-            map: makeVentGrilleTexture(),
-            roughness: 0.7,
-            metalness: 0.2,
-          }),
-        ),
-      );
+    if (!vents.isEmpty) {
+      const ventMat = new THREE.MeshStandardMaterial({
+        map: makeVentGrilleTexture(),
+        roughness: 0.7,
+        metalness: 0.2,
+      });
+      for (const m of vents.meshes(ventMat)) this.group.add(m);
     }
   }
 
@@ -1174,7 +1515,7 @@ export class Level {
    * with its own small texture. The notices (walls and doors alike) merge
    * into the single geometry handed in from build().
    */
-  private buildFittings(notices: GeoBuilder) {
+  private buildFittings(notices: ChunkedGeo) {
     const dummy = new THREE.Object3D();
     const byKind = (k: string) => this.fittingSpots.filter((f) => f.kind === k);
     const hoses = byKind("hose");
@@ -1274,16 +1615,12 @@ export class Level {
       );
     }
 
-    if (notices.idx.length > 0) {
-      this.group.add(
-        new THREE.Mesh(
-          notices.build(),
-          new THREE.MeshStandardMaterial({
-            map: makeNoticeAtlasTexture(this.seed),
-            roughness: 0.9,
-          }),
-        ),
-      );
+    if (!notices.isEmpty) {
+      const noticeMat = new THREE.MeshStandardMaterial({
+        map: makeNoticeAtlasTexture(this.seed),
+        roughness: 0.9,
+      });
+      for (const m of notices.meshes(noticeMat)) this.group.add(m);
     }
   }
 
@@ -1331,12 +1668,12 @@ export class Level {
       q.setFromEuler(e.set(0, f.yaw, 0));
       // diffuser hangs just clear of the housing's underside
       m.compose(p.set(f.pos.x, f.pos.y - 0.079, f.pos.z), q, one);
-      this.panelMesh.setMatrixAt(f.index, m);
+      this.panelMesh.setMatrixAt(f.localIndex, m);
       m.compose(p.set(f.pos.x, f.pos.y - 0.04, f.pos.z), q, one);
-      frameMesh.setMatrixAt(f.index, m);
+      frameMesh.setMatrixAt(f.localIndex, m);
       if (f.state === "off") col.setRGB(0.012, 0.012, 0.01);
       else col.setRGB(f.base[0], f.base[1], f.base[2]); // HDR — feeds bloom
-      this.panelMesh.setColorAt(f.index, col);
+      this.panelMesh.setColorAt(f.localIndex, col);
     }
     this.panelMesh.instanceMatrix.needsUpdate = true;
     if (this.panelMesh.instanceColor) this.panelMesh.instanceColor.needsUpdate = true;
@@ -1388,11 +1725,12 @@ export class Level {
   }
 
   private buildExit() {
-    const facing = this.exit.facing;
+    const exit = this.exit!;
+    const facing = exit.facing;
     const angle = Math.atan2(facing.x, facing.z);
 
     const doorGroup = new THREE.Group();
-    doorGroup.position.copy(this.exit.doorPos);
+    doorGroup.position.copy(exit.doorPos);
     doorGroup.rotation.y = angle;
 
     const doorMat = new THREE.MeshStandardMaterial({
@@ -1436,9 +1774,9 @@ export class Level {
     light.position.set(0, 1.35, 0.45);
     doorGroup.add(light);
 
-    this.exit.door = door;
-    this.exit.sign = sign;
-    this.exit.light = light;
+    exit.door = door;
+    exit.sign = sign;
+    exit.light = light;
     this.group.add(doorGroup);
   }
 

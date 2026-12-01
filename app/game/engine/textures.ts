@@ -334,6 +334,103 @@ export function makeFloorMaps(seed: number): PBRMaps {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/*  STAIR MARBLE — the cream travertine of a 1970s block's stairwell.  */
+/*  Warm bone, drifting cloudy bands, thin rust-brown veins and the    */
+/*  odd filled fissure. Treads take a polish; the nosings do not.      */
+/* ------------------------------------------------------------------ */
+
+export function makeMarbleMaps(seed: number): PBRMaps {
+  const S = 512; // covers ~1.4m — a tread and a bit
+  const rng = mulberry32(seed);
+  const n1 = new ValueNoise(seed + 71);
+  const n2 = new ValueNoise(seed + 72);
+
+  const { canvas, ctx } = makeCanvas(S, S);
+  const img = ctx.createImageData(S, S);
+  const d = img.data;
+
+  // Base stone: bone-cream, clouded by slow bands running one way, the way
+  // a sawn slab reads.
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const i = y * S + x;
+      // Bands are stretched along x so the grain has a direction.
+      const band = n1.fbm(x * 0.0035, y * 0.011, 4);
+      const mottle = n2.fbm(x * 0.02, y * 0.02, 3);
+      const k = 0.9 + band * 0.13 + mottle * 0.07;
+      d[i * 4] = 214 * k;
+      d[i * 4 + 1] = 201 * k;
+      d[i * 4 + 2] = 178 * k;
+      d[i * 4 + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // Veins: rust and grey-brown, wandering roughly along the bedding, each
+  // one thinning out as it goes rather than ending square.
+  const veinColors = ["#9c8163", "#8a7358", "#b09a7c", "#77664f"];
+  for (let v = 0; v < 26; v++) {
+    const y0 = rng() * S;
+    let x = -20;
+    let y = y0;
+    const drift = randRange(rng, -0.22, 0.22);
+    ctx.strokeStyle = veinColors[Math.floor(rng() * veinColors.length)];
+    ctx.globalAlpha = randRange(rng, 0.1, 0.3);
+    ctx.lineWidth = randRange(rng, 0.6, 2.4);
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    while (x < S + 20) {
+      const step = randRange(rng, 12, 34);
+      x += step;
+      y += drift * step + (rng() - 0.5) * 9;
+      ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // A couple of filled fissures — darker, sharper, with a pale repair halo.
+  for (let f = 0; f < 3; f++) {
+    const y0 = rng() * S;
+    let x = rng() * S * 0.4;
+    let y = y0;
+    ctx.strokeStyle = "#6b5a46";
+    ctx.globalAlpha = 0.42;
+    ctx.lineWidth = randRange(rng, 0.8, 1.5);
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    for (let s = 0; s < 9; s++) {
+      x += randRange(rng, 14, 40);
+      y += (rng() - 0.5) * 24;
+      ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // Relief is almost nil — this is a ground and polished slab. The veins sit
+  // very slightly proud where the softer stone around them has worn away.
+  const height = new Float32Array(S * S);
+  const rough = new Float32Array(S * S);
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const i = y * S + x;
+      const micro = n1.noise(x * 0.4, y * 0.4);
+      const wear = n2.fbm(x * 0.006 + 40, y * 0.006, 3);
+      height[i] = micro * 0.18 + wear * 0.12;
+      // Walked-on marble: a soft sheen, dulled in the middle of the tread.
+      rough[i] = 0.26 + wear * 0.2 + micro * 0.06;
+    }
+  }
+
+  return {
+    map: tex(canvas, { srgb: true }),
+    normalMap: tex(normalFromHeight(height, S, S, 0.3)),
+    roughnessMap: tex(grayCanvas(rough, S, S)),
+  };
+}
+
 /* ----------------------------------------------------------- */
 /*  CEILING — smooth white plaster, hairline cracks, damp rings */
 /* ----------------------------------------------------------- */
