@@ -699,6 +699,17 @@ export class World {
     e.pos.y = 3.4 + Math.sin(this.time * 2 + e.id) * 0.25;
     e.yaw = Math.atan2(-e.pos.x, -e.pos.z);
     e.phase += dt * 10;
+    // a survivor within 12 m draws fire: a slow bolt from above (look up!)
+    if (e.attackCd <= 0) {
+      const near = this.nearestPlayer(e.pos.x, e.pos.z);
+      if (near.p && near.d < 12 && Math.random() < 0.5) {
+        e.attackCd = e.def.attackEvery * 1.4;
+        const head = new THREE.Vector3(near.p.pos.x, Math.max(0.6, near.p.headY - 0.25), near.p.pos.z);
+        const from = e.pos.clone().add(new THREE.Vector3(0, -0.3, 0));
+        this.projectiles.push({ id: this.nextId++, kind: "bolt", pos: from, vel: head.sub(from).normalize().multiplyScalar(BOLT.speed * 0.9), life: 4, alive: true });
+        return;
+      }
+    }
     e.attacking = d <= range + 0.5;
     if (e.attacking && e.attackCd <= 0) {
       e.attackCd = e.def.attackEvery;
