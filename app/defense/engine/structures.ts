@@ -156,33 +156,61 @@ export function buildModel(kind: StructureKind): { root: THREE.Group; head?: THR
     return { root, head, glow };
   }
   if (kind === "tesla") {
-    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.65, 0.4, 8), dark);
-    base.position.y = 0.2;
-    const col = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.18, 1.6, 8), steel);
-    col.position.y = 1.2;
-    root.add(base, col);
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.68, 0.32, 6), dark);
+    base.position.y = 0.16;
+    const stripe = new THREE.Mesh(new THREE.CylinderGeometry(0.56, 0.56, 0.06, 6), hazard);
+    stripe.position.y = 0.3;
+    root.add(base, stripe);
+    // ceramic insulator stack
+    const ceramic = new THREE.MeshStandardMaterial({ color: 0xe8e4da, roughness: 0.35 });
     for (let i = 0; i < 4; i++) {
-      const coil = new THREE.Mesh(new THREE.TorusGeometry(0.32 - i * 0.04, 0.045, 6, 20), steel);
-      coil.rotation.x = Math.PI / 2;
-      coil.position.y = 0.7 + i * 0.32;
-      root.add(coil);
+      const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.05, 16), ceramic);
+      disc.position.y = 0.42 + i * 0.09;
+      root.add(disc);
     }
+    // copper secondary winding
+    const copper = new THREE.MeshStandardMaterial({ color: 0xb8673a, metalness: 0.9, roughness: 0.3 });
+    const winding = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 1.1, 16), copper);
+    winding.position.y = 1.32;
+    root.add(winding);
+    for (let i = 0; i < 9; i++) {
+      const turn = new THREE.Mesh(new THREE.TorusGeometry(0.155, 0.012, 6, 18), copper);
+      turn.rotation.x = Math.PI / 2;
+      turn.position.y = 0.82 + i * 0.12;
+      root.add(turn);
+    }
+    // top toroid + the arcing orb inside it
+    const toroid = new THREE.Mesh(new THREE.TorusGeometry(0.34, 0.11, 12, 28), steel);
+    toroid.rotation.x = Math.PI / 2;
+    toroid.position.y = 2.0;
     const glow = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x7fb6ff, emissiveIntensity: 1.4 });
-    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.24, 14, 10), glow);
-    orb.position.y = 2.3;
-    root.add(orb);
+    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.17, 16, 12), glow);
+    orb.position.y = 2.18;
+    root.add(toroid, orb);
     return { root, glow };
   }
-  // shield
-  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.6, 0.45, 6), dark);
-  base.position.y = 0.225;
+  // shield: hex base, three prongs, a crystal hovering between them
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.62, 0.35, 6), dark);
+  base.position.y = 0.175;
   const glow = new THREE.MeshStandardMaterial({ color: 0x000000, emissive: 0x50ffb0, emissiveIntensity: 1.4 });
-  const emitter = new THREE.Mesh(new THREE.OctahedronGeometry(0.3, 0), glow);
-  emitter.position.y = 1.0;
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.05, 6, 20), steel);
+  const emitter = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), glow);
+  emitter.position.y = 1.15;
+  emitter.name = "crystal";
+  root.add(base, emitter);
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    const prong = new THREE.Mesh(rbox(0.08, 0.9, 0.08, 0.03), steel);
+    prong.position.set(Math.sin(a) * 0.32, 0.75, Math.cos(a) * 0.32);
+    prong.rotation.set(0, a, 0);
+    prong.rotateX(0.22);
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.04, 8, 6), glow);
+    tip.position.set(Math.sin(a) * 0.22, 1.2, Math.cos(a) * 0.22);
+    root.add(prong, tip);
+  }
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.04, 6, 24), hazard);
   ring.rotation.x = Math.PI / 2;
-  ring.position.y = 0.6;
-  root.add(base, emitter, ring);
+  ring.position.y = 0.37;
+  root.add(ring);
   const dome = new THREE.Mesh(
     new THREE.SphereGeometry(SHIELD.radius, 28, 14, 0, Math.PI * 2, 0, Math.PI / 2),
     shieldMaterial(),
@@ -198,6 +226,7 @@ class StructureView {
   private glow?: THREE.MeshStandardMaterial;
   private dome?: THREE.Mesh;
   private domeFlash = 0;
+  private crystal: THREE.Object3D | null = null;
   private bar: THREE.Mesh;
   private barBg: THREE.Mesh;
   private pulse = Math.random() * 10;
@@ -210,6 +239,7 @@ class StructureView {
     this.head = m.head;
     this.glow = m.glow;
     this.dome = m.dome;
+    this.crystal = this.root.getObjectByName("crystal") ?? null;
     this.root.position.copy(s.pos);
     this.root.rotation.y = s.yaw;
     // little health bar, shown only when hurt
@@ -240,6 +270,10 @@ class StructureView {
       this.pulse += dt;
       const base = s.kind === "tesla" ? 1.2 + Math.sin(this.pulse * 9) * 0.4 : 1.4;
       this.glow.emissiveIntensity = base;
+    }
+    if (this.crystal) {
+      this.crystal.rotation.y = time * 1.6;
+      this.crystal.position.y = 1.15 + Math.sin(time * 2.2) * 0.06;
     }
     if (this.dome) {
       this.domeFlash = Math.max(0, this.domeFlash - dt * 3);

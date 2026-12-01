@@ -334,10 +334,22 @@ export default function DefenseShell() {
 
 /* --------------------------------- HUD --------------------------------- */
 
-function Bar({ value, color, w = "w-56" }: { value: number; color: string; w?: string }) {
+/** segmented bar with a soft glow — reads like instrument panel, not a div */
+function SegBar({ value, color, segs = 20, w = "w-56", pulse = false }: { value: number; color: string; segs?: number; w?: string; pulse?: boolean }) {
+  const on = Math.round(Math.max(0, Math.min(1, value)) * segs);
   return (
-    <div className={`h-2 ${w} overflow-hidden bg-white/10`}>
-      <div className="h-full transition-[width] duration-150" style={{ width: `${Math.max(0, Math.min(1, value)) * 100}%`, background: color }} />
+    <div className={`flex ${w} gap-[2px] ${pulse ? "animate-pulse" : ""}`}>
+      {Array.from({ length: segs }, (_, i) => (
+        <div
+          key={i}
+          className="h-2.5 flex-1 -skew-x-[20deg]"
+          style={
+            i < on
+              ? { background: color, boxShadow: `0 0 6px ${color}` }
+              : { background: "rgba(255,255,255,0.08)" }
+          }
+        />
+      ))}
     </div>
   );
 }
@@ -346,76 +358,107 @@ function Hud({ hud }: { hud: TDHud }) {
   const coreColor = hud.core > 0.5 ? "#40e0ff" : hud.core > 0.25 ? "#f0c040" : "#ff4040";
   const phase =
     hud.phase === "ready"
-      ? "PREPARE — [N] OR THE TERMINAL TO START WAVE 1"
+      ? "PREPARE · [N] OR THE TERMINAL TO START"
       : hud.phase === "build"
-        ? `NEXT WAVE IN ${hud.buildTimer}s — [N] START NOW`
+        ? `NEXT WAVE IN ${hud.buildTimer}s · [N] NOW`
         : hud.phase === "wave"
           ? `${hud.enemiesLeft} MACHINES LEFT`
           : "";
   const owned = SHOP_ORDER.filter((k) => hud.inventory[k] > 0);
+  const hot = hud.heat > 0.7 || hud.overheated;
+  const panel = "border border-cyan-200/15 bg-[#05101a]/60 backdrop-blur-[2px]";
   return (
     <div className={`${font} pointer-events-none absolute inset-0 text-cyan-50`}>
-      {/* crosshair */}
-      <div className="absolute left-1/2 top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2">
-        <div className="absolute left-1/2 top-0 h-full w-px -translate-x-1/2 bg-cyan-100/70" />
-        <div className="absolute left-0 top-1/2 h-px w-full -translate-y-1/2 bg-cyan-100/70" />
+      {/* crosshair: ring + ticks, warms up with blaster heat */}
+      <div className="absolute left-1/2 top-1/2 h-7 w-7 -translate-x-1/2 -translate-y-1/2">
+        <div className={`absolute inset-0 rounded-full border ${hot ? "border-orange-400/80" : "border-cyan-100/35"}`} />
+        {[0, 90, 180, 270].map((r) => (
+          <div key={r} className="absolute left-1/2 top-1/2 h-px w-2 origin-left" style={{ transform: `rotate(${r}deg) translateX(9px)`, background: hot ? "#fb923c" : "rgba(207,250,254,0.85)" }} />
+        ))}
+        <div className="absolute left-1/2 top-1/2 h-[3px] w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-cyan-50" />
       </div>
 
-      <div className="absolute left-5 top-4 text-sm">
-        WAVE {Math.max(1, hud.wave)}/{hud.totalWaves}
-        <div className="mt-1 text-[11px] text-cyan-100/60">{phase}</div>
+      {/* wave */}
+      <div className={`absolute left-5 top-4 px-4 py-2.5 ${panel}`}>
+        <div className="flex items-baseline gap-2">
+          <span className="text-[10px] text-cyan-200/60">WAVE</span>
+          <span className="text-3xl font-bold leading-none" style={{ textShadow: "0 0 14px rgba(64,224,255,0.5)" }}>
+            {String(Math.max(1, hud.wave)).padStart(2, "0")}
+          </span>
+          <span className="text-sm text-cyan-200/50">/{hud.totalWaves}</span>
+        </div>
+        <div className={`mt-1.5 text-[10px] ${hud.phase === "wave" ? "text-red-300" : "text-amber-200/80"}`}>{phase}</div>
       </div>
 
-      <div className="absolute left-1/2 top-4 flex -translate-x-1/2 flex-col items-center gap-1.5">
-        <div className="text-[11px] text-cyan-100/60">REACTOR CORE {Math.round(hud.core * 100)}%</div>
-        <Bar value={hud.core} color={coreColor} w="w-72" />
+      {/* reactor */}
+      <div className={`absolute left-1/2 top-4 flex -translate-x-1/2 flex-col items-center gap-1.5 px-5 py-2.5 ${panel}`}>
+        <div className="flex w-80 justify-between text-[10px]">
+          <span className="text-cyan-200/70">REACTOR CORE</span>
+          <span style={{ color: coreColor }}>{Math.round(hud.core * 100)}%</span>
+        </div>
+        <SegBar value={hud.core} color={coreColor} segs={30} w="w-80" pulse={hud.core < 0.25} />
         {hud.boss !== null && (
           <>
-            <div className="mt-2 text-[11px] text-red-300">TITAN</div>
-            <Bar value={hud.boss} color="#ff4040" w="w-96" />
+            <div className="mt-2 flex w-96 justify-between text-[10px] text-red-300">
+              <span>TITAN</span>
+              <span>{Math.round(hud.boss * 100)}%</span>
+            </div>
+            <SegBar value={hud.boss} color="#ff4040" segs={40} w="w-96" />
           </>
         )}
       </div>
 
-      <div className="absolute right-5 top-4 text-right text-lg font-bold text-amber-300">
-        {hud.scrap} <span className="text-[11px] font-normal text-amber-300/70">SCRAP</span>
-        {hud.net && <div className="mt-1 text-[10px] font-normal text-cyan-200/60">{hud.net}</div>}
+      {/* scrap */}
+      <div className={`absolute right-5 top-4 px-4 py-2 text-right ${panel}`}>
+        <div className="flex items-baseline justify-end gap-2">
+          <span className="text-amber-300/70">◆</span>
+          <span className="text-2xl font-bold text-amber-300" style={{ textShadow: "0 0 12px rgba(252,211,77,0.45)" }}>{hud.scrap}</span>
+        </div>
+        <div className="text-[9px] text-amber-200/55">SCRAP</div>
+        {hud.net && <div className="mt-1 text-[9px] text-cyan-200/55">{hud.net}</div>}
       </div>
 
-      <div className="absolute bottom-5 left-5 flex flex-col gap-2 text-[11px]">
+      {/* vitals */}
+      <div className={`absolute bottom-5 left-5 flex flex-col gap-2.5 px-4 py-3 text-[10px] ${panel}`}>
         <div className="flex items-center gap-3">
-          <span className="w-12 text-cyan-100/60">HP</span>
-          <Bar value={hud.hp} color={hud.hp < 0.35 ? "#ff5050" : "#60e080"} w="w-44" />
+          <span className="w-9 text-cyan-200/60">HP</span>
+          <SegBar value={hud.hp} color={hud.hp < 0.35 ? "#ff5050" : "#60e080"} segs={16} w="w-44" pulse={hud.hp < 0.25} />
         </div>
         <div className="flex items-center gap-3">
-          <span className="w-12 text-cyan-100/60">HEAT</span>
-          <Bar value={hud.heat} color={hud.overheated ? "#ff5050" : "#f0a040"} w="w-44" />
-          {hud.overheated && <span className="text-red-300">OVERHEAT</span>}
+          <span className="w-9 text-cyan-200/60">HEAT</span>
+          <SegBar value={hud.heat} color={hud.overheated ? "#ff5050" : "#f0a040"} segs={16} w="w-44" pulse={hud.overheated} />
         </div>
+        {hud.overheated && <div className="text-red-300">OVERHEATED — LET IT COOL</div>}
       </div>
 
       {hud.team && hud.team.length > 1 && <Scoreboard team={hud.team} />}
 
-      <div className="absolute bottom-5 right-5 text-right text-[11px]">
-        <div className="text-sm text-cyan-100">
+      {/* tool */}
+      <div className={`absolute bottom-5 right-5 px-4 py-2.5 text-right text-[10px] ${panel}`}>
+        <div className="text-sm text-cyan-50">
           {hud.carrying
-            ? `MOVING: ${STRUCTURES[hud.carrying].name}`
+            ? `MOVING · ${STRUCTURES[hud.carrying].name}`
             : hud.mode === "weapon"
-              ? hud.holstered.right ? "BLASTER HOLSTERED — [H]" : "BLASTER"
-              : `BUILD: ${STRUCTURES[hud.mode].name}`}
+              ? hud.holstered.right ? "BLASTER HOLSTERED · [H]" : "BLASTER"
+              : `BUILD · ${STRUCTURES[hud.mode].name}`}
         </div>
-        <div className="mt-1 text-cyan-100/55">
-          {owned.length ? owned.map((k) => `${STRUCTURES[k].name} ×${hud.inventory[k]}`).join(" · ") : "NOTHING IN THE BAG"} · [Q] CYCLE
+        <div className="mt-1 text-cyan-100/50">
+          {owned.length ? owned.map((k) => `${STRUCTURES[k].name} ×${hud.inventory[k]}`).join(" · ") : "BAG EMPTY"} · [Q] CYCLE
         </div>
       </div>
 
       {hud.prompt && (
-        <div className="absolute bottom-[17%] left-1/2 -translate-x-1/2 text-[13px] text-amber-200">{hud.prompt}</div>
+        <div className="absolute bottom-[17%] left-1/2 -translate-x-1/2 rounded-full border border-amber-200/40 bg-black/55 px-5 py-1.5 text-[12px] text-amber-100">
+          {hud.prompt}
+        </div>
       )}
 
       {!hud.alive && (
-        <div className="absolute inset-0 flex items-center justify-center bg-red-900/30">
-          <div className="text-2xl text-red-200">REBOOTING… {hud.respawn}</div>
+        <div className="absolute inset-0 flex items-center justify-center bg-red-950/40">
+          <div className="text-center">
+            <div className="text-3xl text-red-200">SYSTEM DOWN</div>
+            <div className="mt-2 text-sm text-red-200/70">REBOOTING IN {hud.respawn}</div>
+          </div>
         </div>
       )}
     </div>

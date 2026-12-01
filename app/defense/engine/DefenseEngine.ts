@@ -16,7 +16,7 @@ import { StructureRenderer, Ghost } from "./structures";
 import { Effects } from "./fx";
 import { DefenseAudio } from "./audio";
 import { ShopPanel, ShopAction } from "./shop";
-import { buildSky, buildBeams, Embers, PostFX, bakeEnvironment } from "./atmosphere";
+import { buildSky, buildBeams, Embers, PostFX, bakeEnvironment, buildHalos } from "./atmosphere";
 
 export type TDState = "idle" | "playing" | "paused" | "won" | "lost";
 export type Mode = "weapon" | StructureKind;
@@ -105,6 +105,7 @@ export class DefenseEngine {
   /** muzzle flash light (desktop only — a per-pixel light costs double in VR) */
   private flash = new THREE.PointLight(0x9fe8ff, 0, 8, 2);
   private embers: Embers;
+  private halos: THREE.Group;
 
   private clock = new THREE.Clock();
   private acc = 0;
@@ -217,6 +218,7 @@ export class DefenseEngine {
     buildBeams(this.scene);
     this.embers = new Embers(this.scene);
     this.scene.add(this.flash);
+    this.halos = buildHalos(this.scene);
     this.post = new PostFX(this.renderer, this.scene, this.camera, w, h);
     this.arena.sun.castShadow = true;
     this.robots = new RobotRenderer(this.scene, true);
@@ -556,6 +558,7 @@ export class DefenseEngine {
     // shadows and the extra gate lights are the first things a Quest can't afford
     this.arena.sun.castShadow = false;
     this.flash.visible = false;
+    this.halos.visible = true;
     this.robots.setShadows(false);
     this.structures.setShadows(false);
     this.renderer.toneMappingExposure = 1.1;
@@ -573,6 +576,7 @@ export class DefenseEngine {
     this.vr.hud.setActive(false, this.scene);
     this.arena.sun.castShadow = true;
     this.flash.visible = true;
+    this.halos.visible = false;
     this.robots.setShadows(true);
     this.structures.setShadows(true);
     this.renderer.toneMappingExposure = 1.1;
@@ -1429,7 +1433,7 @@ export class DefenseEngine {
       r.rotation.y = this.elapsed * (0.9 - i * 0.3);
     });
     this.arena.coreGlow.emissive.setRGB(0.19 + (1 - f) * 0.8, 0.88 * f + 0.1, 1 * f + 0.05);
-    this.arena.coreGlow.emissiveIntensity = 1.25 + Math.sin(this.elapsed * (2 + (1 - f) * 8)) * 0.3;
+    this.arena.coreGlow.emissiveIntensity = 0.75 + Math.sin(this.elapsed * (2 + (1 - f) * 8)) * 0.2;
     this.arena.coreLight.color.copy(this.arena.coreGlow.emissive);
     this.arena.coreLight.intensity = w.phase === "lost" ? 0 : 22 + Math.sin(this.elapsed * 3) * 3;
     this.arena.beamMat.uniforms.uTime.value = this.elapsed;

@@ -289,6 +289,31 @@ export class PostFX {
   }
 }
 
+/**
+ * VR has no bloom (post-processing can't run per eye), so the brightest
+ * things get a soft additive halo sprite instead. Hidden on desktop, where
+ * real bloom does the job.
+ */
+export function buildHalos(scene: THREE.Scene): THREE.Group {
+  const g = new THREE.Group();
+  const tex = dotTexture();
+  const add = (x: number, y: number, z: number, size: number, color: THREE.ColorRepresentation, opacity = 0.6) => {
+    const sp = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: tex, color, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }),
+    );
+    sp.position.set(x, y, z);
+    sp.scale.setScalar(size);
+    g.add(sp);
+    return sp;
+  };
+  add(0, 4.4, 0, 6.5, 0x40e0ff, 0.55); // reactor orb
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) add(sx * (HALF - 1.6), 9, sz * (HALF - 1.6), 4, 0xdde6ff, 0.5); // floodlights
+  for (const [x, z] of [[0, -HALF], [-HALF, 0], [HALF, 0]]) add(x, 4, z, 5, 0xff3020, 0.45); // gates
+  g.visible = false;
+  scene.add(g);
+  return g;
+}
+
 /** soft round dot so points aren't squares */
 function dotTexture() {
   const c = document.createElement("canvas");
