@@ -211,6 +211,8 @@ export class DefenseEngine {
   private tipHasPrev = false;
   private meleeHitAt = new Map<number, number>();
   private vrExitTimer = -1;
+  /** seconds both thumbsticks have been held in (the VR pause gesture) */
+  private pauseHold = 0;
 
   // --- scratch
   private vA = new THREE.Vector3();
@@ -326,7 +328,8 @@ export class DefenseEngine {
     this.attachFlat();
 
     this.vr = new VRRig(this.renderer, this.scene, this.camera);
-    this.scene.remove(this.vr.dolly); // we use our own rig
+    this.scene.remove(this.vr.dolly); // we use our own rig…
+    this.vr.adoptGrips(this.dolly); // …so the controllers (and what they hold) ride in it
     this.vr.onGrip = () => this.mountVR();
     this.vr.onSessionEnd = () => this.onVREnd();
     this.renderer.xr.addEventListener("sessionstart", () => this.onVRStart());
@@ -903,7 +906,17 @@ export class DefenseEngine {
     if (hands.right.triggerDown) this.clickQueued = true;
     if (hands.right.aDown) this.cycleMode();
     if (hands.right.bDown && this.mode !== "weapon") this.setMode("weapon");
-    if (hands.right.stickDown) this.toggleScatter();
+    // pause: hold BOTH thumbsticks in (the Quest keeps its menu button for itself)
+    if (hands.left.stick && hands.right.stick) {
+      this.pauseHold += dt;
+      if (this.pauseHold > 0.25) this.vr.hud.show(["PAUSING…", "KEEP BOTH STICKS PRESSED"], 0.3);
+      if (this.pauseHold >= 1.2) {
+        this.pauseHold = 0;
+        this.vr.exit(); // session end → onVREnd → pause() → the menu with RESUME
+        return;
+      }
+    } else this.pauseHold = 0;
+    if (hands.right.stickDown && !hands.left.stick) this.toggleScatter();
     // build mode: flick the right stick up/down to rotate what you're placing
     const ry = hands.right.stickY;
     if (this.mode !== "weapon" && this.turnArmed && Math.abs(ry) > 0.7) {

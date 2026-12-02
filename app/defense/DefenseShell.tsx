@@ -271,6 +271,7 @@ export default function DefenseShell() {
                     ["L-GRIP (free)", "hand shield — parries bolts"],
                     ["R-STICK CLICK", "blaster ↔ scatter"],
                     ["R-TRIGGER (free)", "repair beam on a defense"],
+                    ["BOTH STICKS IN", "hold 1 s: pause / leave VR"],
                   ]
               ).map(([k, a]) => (
                 <div key={k} className="flex items-center gap-3">
