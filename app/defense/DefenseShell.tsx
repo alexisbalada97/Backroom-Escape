@@ -23,10 +23,12 @@ export default function DefenseShell() {
   const [booted, setBooted] = useState(false);
   const [hud, setHud] = useState<TDHud | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [errors, setErrors] = useState<string[]>([]);
   const [stats, setStats] = useState<TDStats | null>(null);
   const [banner, setBanner] = useState<{ title: string; sub: string; tone: "alert" | "good"; key: number } | null>(null);
   const vr = useVRSupport();
   const touchOnly = useTouchOnly();
+  const questUA = useQuestBrowser();
 
   // ---- online co-op
   const [net, setNet] = useState<TDNet | null>(null);
@@ -48,6 +50,7 @@ export default function DefenseShell() {
     onState: (s) => setState(s),
     onHud: (h) => setHud(h),
     onToast: (m) => setToast(m),
+    onError: (m) => setErrors((list) => (list.includes(m) || list.length >= 4 ? list : [...list, m])),
     onStats: (s) => setStats(s),
     onBanner: (title, sub, tone) => setBanner({ title, sub, tone, key: Date.now() }),
     onHitMarker: (k) => {
@@ -150,11 +153,31 @@ export default function DefenseShell() {
     reset(false);
   };
   useEffect(() => () => net?.close(), [net]);
+  // errors outside the game loop (loading, entering VR): catch them too
+  useEffect(() => {
+    const add = (m: string) => setErrors((list) => (list.includes(m) || list.length >= 4 ? list : [...list, m]));
+    const onErr = (e: ErrorEvent) => add(`${e.message} @ ${e.filename?.split("/").pop()}:${e.lineno}`);
+    const onRej = (e: PromiseRejectionEvent) => add(`unhandled: ${e.reason instanceof Error ? e.reason.message : String(e.reason)}`);
+    window.addEventListener("error", onErr);
+    window.addEventListener("unhandledrejection", onRej);
+    return () => {
+      window.removeEventListener("error", onErr);
+      window.removeEventListener("unhandledrejection", onRej);
+    };
+  }, []);
 
   return (
     <div className="fixed inset-0 select-none overflow-hidden bg-[#05070b] text-cyan-50">
       <DefenseCanvas key={runId} callbacksRef={cbRef} onReady={onReady} net={inRun ? net : null} />
 
+      {errors.length > 0 && state !== "playing" && (
+        <div className={`${font} absolute inset-x-4 top-3 z-30 mx-auto max-w-2xl border border-red-400/60 bg-red-950/90 px-4 py-3 text-[11px] leading-5 text-red-100`}>
+          <div className="mb-1 font-bold tracking-[0.2em]">ERROR — SEND A PHOTO OF THIS TO CLAUDE</div>
+          {errors.map((m) => (
+            <div key={m} className="break-words">{m}</div>
+          ))}
+        </div>
+      )}
       {toast && (
         <div className={`${font} pointer-events-none absolute left-1/2 top-[17%] z-20 -translate-x-1/2 border border-cyan-300/25 bg-black/75 px-5 py-2 text-center text-[12px] text-cyan-100`}>
           {toast}
@@ -264,10 +287,12 @@ export default function DefenseShell() {
             {/* VR-only game: without a headset, say so; keep a small flat preview for testing */}
             {!vr && (
               <div className={`${font} w-full text-center text-[12px] leading-6 text-amber-300/85`}>
-                REACTOR SIEGE IS A VR GAME — OPEN THIS PAGE IN THE META QUEST BROWSER
+                {questUA
+                  ? "THIS BROWSER ISN'T OFFERING VR RIGHT NOW — RELOAD THE PAGE, OR CHECK THE SITE'S VR PERMISSION IN THE BROWSER SETTINGS"
+                  : "REACTOR SIEGE IS A VR GAME — OPEN THIS PAGE IN THE META QUEST BROWSER"}
               </div>
             )}
-            {!touchOnly && !vr && (
+            {!touchOnly && !vr && !questUA && (
               <button
                 onClick={play}
                 disabled={!booted}
@@ -674,6 +699,16 @@ function useVRSupport() {
     };
   }, []);
   return ok;
+}
+
+/** the Meta Quest browser (read after mount, so the prerendered HTML matches) */
+function useQuestBrowser() {
+  const [q, setQ] = useState(false);
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setQ(/OculusBrowser|Quest/i.test(navigator.userAgent)));
+    return () => cancelAnimationFrame(id);
+  }, []);
+  return q;
 }
 
 function useTouchOnly() {
