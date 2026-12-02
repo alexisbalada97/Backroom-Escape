@@ -80,6 +80,8 @@ export interface TDCallbacks {
   onStats: (s: TDStats) => void;
   /** a blaster/baton hit landed ("kill" if it finished the robot) */
   onHitMarker?: (kind: "hit" | "kill") => void;
+  /** something threw inside the game loop (shown on the page so it can be reported) */
+  onError?: (message: string) => void;
   /** big centre-screen announcement (wave start / clear) */
   onBanner?: (title: string, sub: string, tone: "alert" | "good") => void;
 }
@@ -158,6 +160,8 @@ export class DefenseEngine {
   private elapsed = 0;
   private startedAt = 0;
   private hudTimer = 0;
+  /** errors already reported (once each), so a frame that keeps failing doesn't spam */
+  private seenErrors = new Set<string>();
   private disposed = false;
   private detach: (() => void) | null = null;
 
@@ -207,6 +211,8 @@ export class DefenseEngine {
   private tipHasPrev = false;
   private meleeHitAt = new Map<number, number>();
   private vrExitTimer = -1;
+  /** seconds both thumbsticks have been held in (the VR pause gesture) */
+  private pauseHold = 0;
 
   // --- scratch
   private vA = new THREE.Vector3();
@@ -322,7 +328,8 @@ export class DefenseEngine {
     this.attachFlat();
 
     this.vr = new VRRig(this.renderer, this.scene, this.camera);
-    this.scene.remove(this.vr.dolly); // we use our own rig
+    this.scene.remove(this.vr.dolly); // we use our own rig…
+    this.vr.adoptGrips(this.dolly); // …so the controllers (and what they hold) ride in it
     this.vr.onGrip = () => this.mountVR();
     this.vr.onSessionEnd = () => this.onVREnd();
     this.renderer.xr.addEventListener("sessionstart", () => this.onVRStart());
@@ -685,6 +692,46 @@ export class DefenseEngine {
     if (this.disposed) return;
     const dt = Math.min(0.05, this.clock.getDelta());
     this.elapsed += dt;
+    // one bad frame must never freeze the headset: report it, keep drawing
+    try {
+      this.tick(dt);
+    } catch (err) {
+      this.reportError(err);
+    }
+    try {
+      if (this.renderer.xr.isPresenting) this.renderer.render(this.scene, this.camera);
+      else this.post.render(this.me.alive ? this.hurtFlash * 0.8 : 0.9);
+    } catch (err) {
+      this.reportError(err);
+    }
+  };
+
+  /** show an error where the player can read it: in the headset and on the page */
+  private reportError(err: unknown) {
+    const e = err instanceof Error ? err : new Error(String(err));
+    const where = (e.stack ?? "").split("\n").find((l) => l.includes(".js") || l.includes(".ts")) ?? "";
+    const key = e.message + where;
+    if (this.seenErrors.has(key)) return;
+    this.seenErrors.add(key);
+    console.error("[reactor-siege]", e);
+    const msg = `ERROR: ${e.message}`.toUpperCase();
+    const lines = ["SOMETHING BROKE — SEND THIS TO CLAUDE:"];
+    for (let i = 0; i < msg.length && lines.length < 5; i += 34) lines.push(msg.slice(i, i + 34));
+    try {
+      this.vr.hud.show(lines, 20);
+    } catch {
+      /* the HUD itself is broken */
+    }
+    this.cb.onError?.(`${e.message} ${where.trim()}`);
+    // a corrupt position (NaN) would leave the whole rig invisible: put me back
+    const p = this.me;
+    if (!Number.isFinite(p.pos.x) || !Number.isFinite(p.pos.z)) p.pos.copy(RESPAWN_POS);
+    if (!Number.isFinite(this.vrYaw)) this.vrYaw = 0;
+    if (!Number.isFinite(this.yaw)) this.yaw = 0;
+    if (!Number.isFinite(this.bodyYaw)) this.bodyYaw = 0;
+  }
+
+  private tick(dt: number) {
     const w = this.world;
 
     if (this.state === "playing") {
@@ -739,9 +786,13 @@ export class DefenseEngine {
     }
     this.embers.update(dt, this.elapsed);
     this.flash.intensity = Math.max(0, this.flash.intensity - dt * 120);
-    if (this.renderer.xr.isPresenting) this.renderer.render(this.scene, this.camera);
-    else this.post.render(this.me.alive ? this.hurtFlash * 0.8 : 0.9);
-  };
+    // NaN creeping into my position would leave the rig (and the controllers) invisible
+    const p = this.me;
+    if (!Number.isFinite(p.pos.x) || !Number.isFinite(p.pos.z)) {
+      p.pos.copy(RESPAWN_POS);
+      this.reportError(new Error("player position was NaN — reset"));
+    }
+  }
 
   /**
    * Menu / result screens: a slow crane shot circling the reactor instead
@@ -855,7 +906,17 @@ export class DefenseEngine {
     if (hands.right.triggerDown) this.clickQueued = true;
     if (hands.right.aDown) this.cycleMode();
     if (hands.right.bDown && this.mode !== "weapon") this.setMode("weapon");
-    if (hands.right.stickDown) this.toggleScatter();
+    // pause: hold BOTH thumbsticks in (the Quest keeps its menu button for itself)
+    if (hands.left.stick && hands.right.stick) {
+      this.pauseHold += dt;
+      if (this.pauseHold > 0.25) this.vr.hud.show(["PAUSING…", "KEEP BOTH STICKS PRESSED"], 0.3);
+      if (this.pauseHold >= 1.2) {
+        this.pauseHold = 0;
+        this.vr.exit(); // session end → onVREnd → pause() → the menu with RESUME
+        return;
+      }
+    } else this.pauseHold = 0;
+    if (hands.right.stickDown && !hands.left.stick) this.toggleScatter();
     // build mode: flick the right stick up/down to rotate what you're placing
     const ry = hands.right.stickY;
     if (this.mode !== "weapon" && this.turnArmed && Math.abs(ry) > 0.7) {

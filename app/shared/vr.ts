@@ -116,6 +116,15 @@ export class VRRig {
     });
   }
 
+  /**
+   * Games that move their own rig (instead of this.dolly) must carry the
+   * controllers along: a grip outside the scene graph is never drawn, and
+   * anything held in it — guns, hands, pointers — vanishes with it.
+   */
+  adoptGrips(parent: THREE.Object3D) {
+    for (const g of this.grips) parent.add(g);
+  }
+
   get active() {
     return this.session !== null;
   }
